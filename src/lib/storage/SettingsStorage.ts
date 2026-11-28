@@ -497,16 +497,21 @@ export function isStaticOrGitHubPagesHost(): boolean {
   if (typeof window === 'undefined') return false;
   const host = window.location.hostname.toLowerCase();
   return (
-    host.endsWith('github.io') ||
-    (!host.includes('localhost') &&
-      !host.includes('127.0.0.1') &&
-      !host.endsWith('.run.app'))
+    host === 'github.io' ||
+    host.endsWith('.github.io') ||
+    host.endsWith('.gitlab.io') ||
+    host.endsWith('.bitbucket.io') ||
+    host.endsWith('.surge.sh')
   );
 }
 
 export function getEffectiveApiBaseUrl(): string {
+  const custom = mainStorage.getString(SettingsKeys.CUSTOM_REMOTE_BACKEND);
+  if (custom && custom.trim()) {
+    return custom.trim().replace(/\/+$/, '');
+  }
   if (isStaticOrGitHubPagesHost()) {
-    return settingsStorage.getRemoteBackendUrl();
+    return getDefaultRemoteBackendUrl();
   }
   return '';
 }

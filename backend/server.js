@@ -953,11 +953,16 @@ function startBackend() {
           ? Buffer.from(bodyBase64, 'base64')
           : undefined;
 
-      const PROXY_DIRECT_TIMEOUT_MS = Math.min(UPSTREAM_TIMEOUT_MS, 8500);
-      const PROXY_ALT_TIMEOUT_MS = Math.min(UPSTREAM_TIMEOUT_MS, 5500);
-      const PROXY_TUNNEL_TIMEOUT_MS = Math.min(UPSTREAM_TIMEOUT_MS, 8500);
+      const PROXY_START = Date.now();
+      const PROXY_OVERALL_BUDGET_MS = 16500;
+      const remainingBudgetMs = () =>
+        Math.max(0, PROXY_OVERALL_BUDGET_MS - (Date.now() - PROXY_START));
+      const PROXY_DIRECT_TIMEOUT_MS = Math.min(UPSTREAM_TIMEOUT_MS, 6500);
+      const PROXY_ALT_TIMEOUT_MS = Math.min(UPSTREAM_TIMEOUT_MS, 3500);
+      const PROXY_TUNNEL_TIMEOUT_MS = Math.min(UPSTREAM_TIMEOUT_MS, 5500);
       const initialUrlObj = new URL(url);
       const initialHostLower = initialUrlObj.hostname.toLowerCase();
+      const logTarget = `${initialUrlObj.origin}${initialUrlObj.pathname}`;
 
       const isProxyChallengeOrBlocked = resp => {
         if (!resp) return true;
@@ -1311,8 +1316,12 @@ function startBackend() {
         }
       };
 
-      if (activeCached) {
+      const boundedTimeout = preferredMs =>
+        Math.max(1200, Math.min(preferredMs, remainingBudgetMs()));
+
+      if (activeCached && remainingBudgetMs() > 1500) {
         try {
+          const t = boundedTimeout(PROXY_DIRECT_TIMEOUT_MS);
           const cIp = activeCached.kind === 'ip' ? activeCached.value : '';
           const cProxy = activeCached.kind === 'proxy' ? activeCached.value : '';
           const cachedRes = isKnownH2Host
@@ -1325,9 +1334,9 @@ function startBackend() {
                 8,
                 cIp,
                 cProxy,
-                PROXY_DIRECT_TIMEOUT_MS,
+                t,
               )
-            : await fetchProxyViaHttp1(cIp, cProxy, PROXY_DIRECT_TIMEOUT_MS);
+            : await fetchProxyViaHttp1(cIp, cProxy, t);
           keepPreferredResponse(cachedRes);
         } catch (err) {
           lastError = err;
@@ -1338,7 +1347,7 @@ function startBackend() {
         }
       }
 
-      if (!response && isKnownH2Host) {
+      if (!response && isKnownH2Host && remainingBudgetMs() > 1500) {
         try {
           keepPreferredResponse(
             await fetchProxyViaHttp2(
@@ -1350,7 +1359,7 @@ function startBackend() {
               8,
               '',
               '',
-              PROXY_DIRECT_TIMEOUT_MS,
+              boundedTimeout(PROXY_DIRECT_TIMEOUT_MS),
             ),
           );
         } catch (err) {
@@ -1358,12 +1367,12 @@ function startBackend() {
         }
       }
 
-      if (isProxyChallengeOrBlocked(response)) {
+      if (isProxyChallengeOrBlocked(response) && remainingBudgetMs() > 1500) {
         try {
           const axiosRes = await fetchProxyViaHttp1(
             '',
             '',
-            PROXY_DIRECT_TIMEOUT_MS,
+            boundedTimeout(PROXY_DIRECT_TIMEOUT_MS),
           );
           keepPreferredResponse(axiosRes);
         } catch (err) {
@@ -1372,6 +1381,7 @@ function startBackend() {
 
         if (
           !isKnownH2Host &&
+          remainingBudgetMs() > 2000 &&
           (!response ||
             response.status === 426 ||
             response.status === 427 ||
@@ -1388,7 +1398,7 @@ function startBackend() {
               8,
               '',
               '',
-              PROXY_DIRECT_TIMEOUT_MS,
+              boundedTimeout(PROXY_DIRECT_TIMEOUT_MS),
             );
             keepPreferredResponse(h2Fallback);
           } catch (err) {
@@ -1397,25 +1407,27 @@ function startBackend() {
         }
       }
 
-      if (isProxyChallengeOrBlocked(response)) {
+      if (isProxyChallengeOrBlocked(response) && remainingBudgetMs() > 3500) {
         const altIps = await resolveAlternateEdgeIps(initialUrlObj.hostname);
-        for (const ip of altIps.slice(0, 4)) {
+        for (const ip of altIps.slice(0, 2)) {
+          if (remainingBudgetMs() < 2000) break;
           let candidate;
           try {
             candidate = await fetchProxyViaHttp1(
               ip,
               '',
-              PROXY_ALT_TIMEOUT_MS,
+              boundedTimeout(PROXY_ALT_TIMEOUT_MS),
             );
           } catch (err) {
             lastError = err;
             candidate = undefined;
           }
           if (
-            !candidate ||
-            candidate.status === 426 ||
-            candidate.status === 427 ||
-            candidate.status === 428
+            remainingBudgetMs() > 2000 &&
+            (!candidate ||
+              candidate.status === 426 ||
+              candidate.status === 427 ||
+              candidate.status === 428)
           ) {
             try {
               const h2Candidate = await fetchProxyViaHttp2(
@@ -1427,7 +1439,7 @@ function startBackend() {
                 8,
                 ip,
                 '',
-                PROXY_ALT_TIMEOUT_MS,
+                boundedTimeout(PROXY_ALT_TIMEOUT_MS),
               );
               if (!candidate || !isProxyChallengeOrBlocked(h2Candidate)) {
                 candidate = h2Candidate;
@@ -1448,26 +1460,28 @@ function startBackend() {
         }
       }
 
-      if (isProxyChallengeOrBlocked(response)) {
+      if (isProxyChallengeOrBlocked(response) && remainingBudgetMs() > 2500) {
         const tunnels = await getAvailableProxyTunnels();
-        for (const proxyUrl of tunnels) {
+        for (const proxyUrl of tunnels.slice(0, 2)) {
+          if (remainingBudgetMs() < 2000) break;
           let candidate;
           try {
             candidate = await fetchProxyViaHttp1(
               '',
               proxyUrl,
-              PROXY_TUNNEL_TIMEOUT_MS,
+              boundedTimeout(PROXY_TUNNEL_TIMEOUT_MS),
             );
           } catch (err) {
             lastError = err;
             candidate = undefined;
           }
           if (
-            !candidate ||
-            candidate.status === 426 ||
-            candidate.status === 427 ||
-            candidate.status === 428 ||
-            isProxyChallengeOrBlocked(candidate)
+            remainingBudgetMs() > 2000 &&
+            (!candidate ||
+              candidate.status === 426 ||
+              candidate.status === 427 ||
+              candidate.status === 428 ||
+              isProxyChallengeOrBlocked(candidate))
           ) {
             try {
               const h2Candidate = await fetchProxyViaHttp2(
@@ -1479,7 +1493,7 @@ function startBackend() {
                 8,
                 '',
                 proxyUrl,
-                PROXY_TUNNEL_TIMEOUT_MS,
+                boundedTimeout(PROXY_TUNNEL_TIMEOUT_MS),
               );
               if (!candidate || !isProxyChallengeOrBlocked(h2Candidate)) {
                 candidate = h2Candidate;
@@ -1502,15 +1516,18 @@ function startBackend() {
 
       const upperMethod = String(method).toUpperCase();
       const shouldTryPublicRelay =
-        upperMethod === 'GET' && isProxyChallengeOrBlocked(response);
+        upperMethod === 'GET' &&
+        isProxyChallengeOrBlocked(response) &&
+        remainingBudgetMs() > 2000;
 
       if (shouldTryPublicRelay) {
+        const relayTimeoutMs = Math.min(2500, Math.max(1200, remainingBudgetMs()));
         try {
           const relayPayload = await Promise.any([
             (async () => {
               const aoRes = await axios.get(
                 `https://api.allorigins.win/get?url=${encodeURIComponent(url)}`,
-                {timeout: 5500, validateStatus: () => true},
+                {timeout: relayTimeoutMs, validateStatus: () => true},
               );
               const contents = aoRes.data?.contents;
               const httpCode = Number(aoRes.data?.status?.http_code || 0);
@@ -1542,7 +1559,7 @@ function startBackend() {
                 `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(url)}`,
                 {
                   responseType: 'arraybuffer',
-                  timeout: 5500,
+                  timeout: relayTimeoutMs,
                   validateStatus: () => true,
                 },
               );
@@ -1571,6 +1588,9 @@ function startBackend() {
               throw new Error(`CodeTabs HTTP ${ctRes.status}`);
             })(),
           ]);
+          console.info(
+            `[Proxy] ${upperMethod} ${logTarget} -> relay ${relayPayload.status} (${Date.now() - PROXY_START}ms)`,
+          );
           res.json(relayPayload);
           return;
         } catch {
@@ -1579,7 +1599,7 @@ function startBackend() {
       }
 
       if (!response) {
-        throw lastError || new Error(`Upstream request timed out or failed for ${url}`);
+        throw lastError || new Error(`Upstream request timed out or failed for ${logTarget}`);
       }
 
       const responseHeaders = {};
@@ -1605,6 +1625,13 @@ function startBackend() {
         ? response.data
         : Buffer.from(response.data || []);
 
+      const elapsedMs = Date.now() - PROXY_START;
+      if (elapsedMs > 2500 || Number(response.status || 0) >= 400) {
+        console.info(
+          `[Proxy] ${upperMethod} ${logTarget} -> ${response.status} (${elapsedMs}ms)`,
+        );
+      }
+
       res.json({
         status: response.status,
         statusText: response.statusText || '',
@@ -1613,6 +1640,20 @@ function startBackend() {
         bodyBase64: rawBuffer.toString('base64'),
       });
     } catch (error) {
+      const target =
+        typeof req.body?.url === 'string'
+          ? (() => {
+              try {
+                const u = new URL(req.body.url);
+                return `${u.origin}${u.pathname}`;
+              } catch {
+                return 'invalid-url';
+              }
+            })()
+          : 'missing-url';
+      console.warn(
+        `[Proxy] FAIL ${String(req.body?.method || 'GET').toUpperCase()} ${target} -> ${error?.message || 'Proxy request failed'}`,
+      );
       res.status(502).json({
         error: error?.message || 'Proxy request failed',
       });

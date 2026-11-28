@@ -5,6 +5,7 @@ import {
   isStaticOrGitHubPagesHost,
   settingsStorage,
 } from '../storage';
+import {debugLogFailure, debugLogStart, debugLogSuccess} from '../debugLogger';
 
 const EXPIRE_TIME = 60 * 60 * 1000;
 const ENRICH_CACHE_TTL = 10 * 60 * 1000;
@@ -55,7 +56,8 @@ export function isStaleUrl(raw?: string | null): boolean {
 
 function getProxyEndpoint(): string {
   if (isStaticOrGitHubPagesHost()) {
-    return `${settingsStorage.getRemoteBackendUrl()}/api/proxy`;
+    const remote = settingsStorage.getRemoteBackendUrl();
+    return remote ? `${remote}/api/proxy` : '';
   }
   return '/api/proxy';
 }
@@ -78,10 +80,14 @@ async function resolvePortalUrlViaProxy(
   pattern: RegExp,
   fallbackUrl: string,
 ): Promise<string> {
+  const proxyEndpoint = getProxyEndpoint();
+  if (!proxyEndpoint) {
+    return fallbackUrl;
+  }
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
-    const res = await fetch(getProxyEndpoint(), {
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const res = await fetch(proxyEndpoint, {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({url: portalUrl, method: 'GET', redirect: 'follow'}),
@@ -134,10 +140,15 @@ async function fetchJsonDirectOrProxy(
     clearTimeout(timer);
   }
 
+  const proxyEndpoint = getProxyEndpoint();
+  if (!proxyEndpoint) {
+    return null;
+  }
+
   try {
     const controller2 = new AbortController();
     const timer2 = setTimeout(() => controller2.abort(), timeoutMs);
-    const proxyRes = await fetch(getProxyEndpoint(), {
+    const proxyRes = await fetch(proxyEndpoint, {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({url, method: 'GET', redirect: 'follow'}),
@@ -355,6 +366,10 @@ export const getBaseUrl = async (
     }
 
     // 1. For non-Zenda sources (e.g. rahul882213), resolve directly from that source's own urls.json first
+    const startedAt = debugLogStart('getBaseUrl', providerValue, {
+      author: effectiveAuthor,
+    });
+
     if (isCustomNonZendaSource) {
       const sourceMap = await getSourceUrlsMap(sourceAuthor || effectiveAuthor);
       const sourceEntry = sourceMap
@@ -368,34 +383,39 @@ export const getBaseUrl = async (
         const cleanUrl = sourceEntry.url.trim().replace(/\/+$/, '');
         cacheStorageService.setString(cacheKey, cleanUrl);
         cacheStorageService.setObject(timeKey, Date.now());
+        debugLogSuccess('getBaseUrl:sourceMap', providerValue, startedAt);
         return cleanUrl;
       }
     }
 
-    // 2. Try backend /api/base-url endpoint (Zenda-Cross / Punisher mirrors)
-    try {
-      const apiPrefix = getEffectiveApiBaseUrl();
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 5000);
-      const res = await fetch(
-        `${apiPrefix}/api/base-url?provider=${encodeURIComponent(providerValue)}`,
-        {signal: controller.signal},
-      ).finally(() => clearTimeout(timer));
-      const contentType = res.headers.get('content-type') || '';
-      if (res.ok && contentType.includes('application/json')) {
-        const data = await res.json();
-        if (
-          data?.url &&
-          typeof data.url === 'string' &&
-          !isStaleUrl(data.url)
-        ) {
-          cacheStorageService.setString(cacheKey, data.url);
-          cacheStorageService.setObject(timeKey, Date.now());
-          return data.url;
+    // 2. Try backend /api/base-url endpoint (only if same-origin server or remote backend URL exists)
+    const apiPrefix = getEffectiveApiBaseUrl();
+    const canCallApiBaseUrl = !isStaticOrGitHubPagesHost() || Boolean(apiPrefix);
+    if (canCallApiBaseUrl) {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 5000);
+        const res = await fetch(
+          `${apiPrefix}/api/base-url?provider=${encodeURIComponent(providerValue)}`,
+          {signal: controller.signal},
+        ).finally(() => clearTimeout(timer));
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) {
+          const data = await res.json();
+          if (
+            data?.url &&
+            typeof data.url === 'string' &&
+            !isStaleUrl(data.url)
+          ) {
+            cacheStorageService.setString(cacheKey, data.url);
+            cacheStorageService.setObject(timeKey, Date.now());
+            debugLogSuccess('getBaseUrl:api', providerValue, startedAt);
+            return data.url;
+          }
         }
+      } catch {
+        // Fall through to direct GitHub + portal lookup
       }
-    } catch {
-      // Fall through to direct GitHub + portal lookup
     }
 
     // 3. Fallback: Fetch & enrich Zenda urls.json directly in browser
@@ -405,9 +425,16 @@ export const getBaseUrl = async (
     if (entry?.url && typeof entry.url === 'string') {
       cacheStorageService.setString(cacheKey, entry.url);
       cacheStorageService.setObject(timeKey, Date.now());
+      debugLogSuccess('getBaseUrl:enriched', providerValue, startedAt);
       return entry.url;
     }
 
+    debugLogFailure(
+      'getBaseUrl',
+      providerValue,
+      startedAt,
+      'No base URL entry resolved',
+    );
     return cachedUrl && !isStaleUrl(cachedUrl) ? cachedUrl : '';
   } catch (error) {
     console.error(`Error fetching baseUrl for ${providerValue}:`, error);

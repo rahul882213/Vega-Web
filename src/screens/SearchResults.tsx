@@ -7,6 +7,11 @@ import {providerManager} from '../lib/services/ProviderManager';
 import {ProviderExtension} from '../lib/storage';
 import {Post} from '../lib/providers/types';
 import {Slider} from '../components/Slider';
+import {
+  debugLogFailure,
+  debugLogStart,
+  debugLogSuccess,
+} from '../lib/debugLogger';
 
 interface ProviderSearchState {
   posts: Post[];
@@ -45,6 +50,10 @@ export const SearchResults: React.FC<{
       controllersRef.current[item.value] = controller;
       const timeoutId = window.setTimeout(() => controller.abort(), 24000);
 
+      const startedAt = debugLogStart('search.provider', routeParams.filter, {
+        provider: item.value,
+      });
+
       setResultsByProvider(prev => ({
         ...prev,
         [item.value]: {
@@ -64,16 +73,24 @@ export const SearchResults: React.FC<{
         });
         window.clearTimeout(timeoutId);
         if (controller.signal.aborted) return;
+        const list = Array.isArray(data) ? data : [];
+        debugLogSuccess('search.provider', routeParams.filter, startedAt, {
+          provider: item.value,
+          count: list.length,
+        });
         setResultsByProvider(prev => ({
           ...prev,
           [item.value]: {
-            posts: Array.isArray(data) ? data : [],
+            posts: list,
             loading: false,
             error: false,
           },
         }));
-      } catch {
+      } catch (err) {
         window.clearTimeout(timeoutId);
+        debugLogFailure('search.provider', routeParams.filter, startedAt, err, {
+          provider: item.value,
+        });
         if (controllersRef.current[item.value] !== controller) return;
         setResultsByProvider(prev => ({
           ...prev,

@@ -1,6 +1,7 @@
-import {Post} from './providers/types';
+import {Catalog, Post} from './providers/types';
 import {ProviderExtension} from './storage/extensionStorage';
 import {providerManager} from './services/ProviderManager';
+import {debugLogFailure, debugLogStart, debugLogSuccess} from './debugLogger';
 
 export interface HomePageData {
   title: string;
@@ -9,54 +10,105 @@ export interface HomePageData {
   error?: string;
 }
 
+export const fetchProviderCatalog = async (
+  activeProvider: ProviderExtension,
+  signal?: AbortSignal,
+): Promise<Catalog[]> => {
+  const startedAt = debugLogStart('homeCatalog', activeProvider.value, {
+    author: activeProvider.source?.author,
+  });
+  try {
+    const catalog = await providerManager.getCatalogAsync({
+      providerValue: activeProvider.value,
+      sourceAuthor: activeProvider.source?.author,
+      signal,
+    });
+    if (!catalog || catalog.length === 0) {
+      throw new Error(
+        `No categories found for ${activeProvider.display_name || activeProvider.value}`,
+      );
+    }
+    debugLogSuccess('homeCatalog', activeProvider.value, startedAt, {
+      categories: catalog.length,
+    });
+    return catalog;
+  } catch (err) {
+    debugLogFailure('homeCatalog', activeProvider.value, startedAt, err);
+    throw err;
+  }
+};
+
+export const fetchProviderCategoryPosts = async (
+  activeProvider: ProviderExtension,
+  item: Catalog,
+  signal: AbortSignal,
+): Promise<HomePageData> => {
+  const startedAt = debugLogStart('homeSection', activeProvider.value, {
+    section: item.title,
+    filter: item.filter,
+  });
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (signal.aborted) {
+      throw new Error('Request aborted');
+    }
+    try {
+      const data = await providerManager.getPosts({
+        filter: item.filter,
+        page: 1,
+        providerValue: activeProvider.value,
+        sourceAuthor: activeProvider.source?.author,
+        signal,
+      });
+      const posts = Array.isArray(data) ? data : [];
+      if (posts.length > 0 || attempt === 1) {
+        debugLogSuccess('homeSection', activeProvider.value, startedAt, {
+          section: item.title,
+          posts: posts.length,
+        });
+        return {
+          title: item.title,
+          Posts: posts,
+          filter: item.filter,
+        };
+      }
+    } catch (error) {
+      lastError = error;
+      const errMsg = String(
+        error instanceof Error ? error.message : error || '',
+      ).toLowerCase();
+      const nonRetryable =
+        signal.aborted ||
+        errMsg.includes('timed out') ||
+        errMsg.includes('timeout') ||
+        errMsg.includes('aborted') ||
+        errMsg.includes('suspended') ||
+        errMsg.includes('503');
+      if (nonRetryable || attempt === 1) {
+        debugLogFailure('homeSection', activeProvider.value, startedAt, error, {
+          section: item.title,
+        });
+        throw error instanceof Error ? error : new Error('Failed to load section');
+      }
+    }
+    await new Promise(resolve => globalThis.setTimeout(resolve, 250));
+  }
+
+  if (lastError) {
+    throw lastError instanceof Error ? lastError : new Error('Failed to load section');
+  }
+  return {title: item.title, Posts: [], filter: item.filter};
+};
+
 export const getHomePageData = async (
   activeProvider: ProviderExtension,
   signal: AbortSignal,
 ): Promise<HomePageData[]> => {
-  const catalog = await providerManager.getCatalogAsync({
-    providerValue: activeProvider.value,
-    sourceAuthor: activeProvider.source?.author,
-  });
-
+  const catalog = await fetchProviderCatalog(activeProvider, signal);
   if (catalog.length === 0 || signal.aborted) {
     return [];
   }
-
-  const fetchCategory = async (item: (typeof catalog)[number]): Promise<HomePageData> => {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if (signal.aborted) {
-        return {title: item.title, Posts: [], filter: item.filter};
-      }
-      try {
-        const data = await providerManager.getPosts({
-          filter: item.filter,
-          page: 1,
-          providerValue: activeProvider.value,
-          sourceAuthor: activeProvider.source?.author,
-          signal,
-        });
-        const posts = Array.isArray(data) ? data : [];
-        if (posts.length > 0 || attempt === 1) {
-          return {
-            title: item.title,
-            Posts: posts,
-            filter: item.filter,
-          };
-        }
-      } catch (error) {
-        if (attempt === 1) {
-          return {
-            title: item.title,
-            Posts: [],
-            filter: item.filter,
-            error: error instanceof Error ? error.message : 'Failed to load',
-          };
-        }
-      }
-      await new Promise(r => setTimeout(r, 300));
-    }
-    return {title: item.title, Posts: [], filter: item.filter};
-  };
 
   const results: HomePageData[] = new Array(catalog.length);
   const concurrency = 4;
@@ -67,7 +119,21 @@ export const getHomePageData = async (
     async () => {
       while (nextIdx < catalog.length && !signal.aborted) {
         const current = nextIdx++;
-        results[current] = await fetchCategory(catalog[current]);
+        const item = catalog[current];
+        try {
+          results[current] = await fetchProviderCategoryPosts(
+            activeProvider,
+            item,
+            signal,
+          );
+        } catch (error) {
+          results[current] = {
+            title: item.title,
+            Posts: [],
+            filter: item.filter,
+            error: error instanceof Error ? error.message : 'Failed to load',
+          };
+        }
       }
     },
   );

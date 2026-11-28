@@ -18,6 +18,12 @@ import {mainStorage, cacheStorage, getEffectiveApiBaseUrl} from '../lib/storage'
 import useContinueWatchingStore from '../lib/zustand/continueWatchingStore';
 import useDownloadsStore from '../lib/zustand/downloadsStore';
 import {showAppDialog} from '../lib/zustand/appDialogStore';
+import {
+  debugLogFailure,
+  debugLogStart,
+  debugLogSuccess,
+  sanitizeUrlForLog,
+} from '../lib/debugLogger';
 
 interface SeasonListProps {
   LinkList: Link[];
@@ -77,6 +83,7 @@ export const SeasonList: React.FC<SeasonListProps> = ({
   const [menuOpenForLink, setMenuOpenForLink] = useState<string | null>(null);
   const [downloadingLink, setDownloadingLink] = useState<string | null>(null);
   const [, setWatchedTick] = useState(0);
+  const [retryTick, setRetryTick] = useState(0);
 
   useEffect(() => {
     if (activeSeasonIndex >= LinkList.length) {
@@ -87,10 +94,13 @@ export const SeasonList: React.FC<SeasonListProps> = ({
   useEffect(() => {
     let cancelled = false;
     const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 22000);
 
     async function loadSeasonEpisodes() {
       if (!activeSeason) {
         setEpisodes([]);
+        setEpisodeError(null);
+        setEpisodeLoading(false);
         return;
       }
 
@@ -121,6 +131,11 @@ export const SeasonList: React.FC<SeasonListProps> = ({
 
       setEpisodeLoading(true);
       setEpisodeError(null);
+      const startedAt = debugLogStart(
+        'episodes.getEpisodes',
+        sanitizeUrlForLog(activeSeason.episodesLink),
+        {provider: providerValue, season: activeSeason.title},
+      );
       try {
         const fetched = await providerManager.getEpisodes({
           url: activeSeason.episodesLink,
@@ -129,17 +144,32 @@ export const SeasonList: React.FC<SeasonListProps> = ({
           signal: controller.signal,
         });
         if (!cancelled) {
-          setEpisodes(Array.isArray(fetched) ? fetched : []);
+          const list = Array.isArray(fetched) ? fetched : [];
+          debugLogSuccess(
+            'episodes.getEpisodes',
+            sanitizeUrlForLog(activeSeason.episodesLink),
+            startedAt,
+            {provider: providerValue, count: list.length},
+          );
+          setEpisodes(list);
           setSelectedRangeStart(0);
         }
       } catch (err) {
         if (!cancelled) {
+          debugLogFailure(
+            'episodes.getEpisodes',
+            sanitizeUrlForLog(activeSeason.episodesLink),
+            startedAt,
+            err,
+            {provider: providerValue},
+          );
           setEpisodeError(
             err instanceof Error ? err.message : 'Failed to load episodes',
           );
           setEpisodes([]);
         }
       } finally {
+        window.clearTimeout(timeoutId);
         if (!cancelled) {
           setEpisodeLoading(false);
         }
@@ -149,9 +179,10 @@ export const SeasonList: React.FC<SeasonListProps> = ({
     loadSeasonEpisodes();
     return () => {
       cancelled = true;
+      window.clearTimeout(timeoutId);
       controller.abort();
     };
-  }, [activeSeason, providerValue, sourceAuthor]);
+  }, [activeSeason, providerValue, sourceAuthor, retryTick]);
 
   const isEpisodeCompleted = (link: string): boolean =>
     cacheStorage.getBool(`watched_${link}`, false);
@@ -234,8 +265,14 @@ export const SeasonList: React.FC<SeasonListProps> = ({
   const handleDownload = async (ep: EpisodeLink) => {
     if (downloadingLink) return;
     setDownloadingLink(ep.link);
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 30000);
+    const startedAt = debugLogStart(
+      'download.getStream',
+      sanitizeUrlForLog(ep.link),
+      {provider: providerValue, title: ep.title},
+    );
     try {
-      const controller = new AbortController();
       const streams = await providerManager.getStream({
         link: ep.link,
         type,
@@ -244,6 +281,12 @@ export const SeasonList: React.FC<SeasonListProps> = ({
         isDownload: true,
         signal: controller.signal,
       });
+      debugLogSuccess(
+        'download.getStream',
+        sanitizeUrlForLog(ep.link),
+        startedAt,
+        {provider: providerValue, count: streams?.length ?? 0},
+      );
 
       if (!streams || streams.length === 0) {
         showAppDialog({
@@ -301,6 +344,13 @@ export const SeasonList: React.FC<SeasonListProps> = ({
         variant: 'success',
       });
     } catch (err) {
+      debugLogFailure(
+        'download.getStream',
+        sanitizeUrlForLog(ep.link),
+        startedAt,
+        err,
+        {provider: providerValue},
+      );
       markError(
         `${providerValue}:${ep.link}`,
         err instanceof Error ? err.message : 'Download failed',
@@ -311,6 +361,7 @@ export const SeasonList: React.FC<SeasonListProps> = ({
         variant: 'error',
       });
     } finally {
+      window.clearTimeout(timeoutId);
       setDownloadingLink(null);
     }
   };
@@ -512,7 +563,7 @@ export const SeasonList: React.FC<SeasonListProps> = ({
             {episodeError}
           </p>
           <button
-            onClick={() => setActiveSeasonIndex(i => i)}
+            onClick={() => setRetryTick(t => t + 1)}
             className="px-4 py-2 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
             style={{
               backgroundColor: colors.primary,

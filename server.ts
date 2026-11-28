@@ -661,11 +661,16 @@ async function startServer() {
           ? Buffer.from(bodyBase64, 'base64')
           : undefined;
 
-      const PROXY_DIRECT_TIMEOUT_MS = 8500;
-      const PROXY_ALT_TIMEOUT_MS = 5500;
-      const PROXY_TUNNEL_TIMEOUT_MS = 8500;
+      const PROXY_START = Date.now();
+      const PROXY_OVERALL_BUDGET_MS = 16500;
+      const remainingBudgetMs = () =>
+        Math.max(0, PROXY_OVERALL_BUDGET_MS - (Date.now() - PROXY_START));
+      const PROXY_DIRECT_TIMEOUT_MS = 6500;
+      const PROXY_ALT_TIMEOUT_MS = 3500;
+      const PROXY_TUNNEL_TIMEOUT_MS = 5500;
       const initialUrlObj = new URL(url);
       const initialHostLower = initialUrlObj.hostname.toLowerCase();
+      const logTarget = `${initialUrlObj.origin}${initialUrlObj.pathname}`;
 
       const isProxyChallengeOrBlocked = (resp: any): boolean => {
         if (!resp) return true;
@@ -986,8 +991,12 @@ async function startServer() {
         }
       };
 
-      if (cachedIp) {
+      const boundedTimeout = (preferredMs: number) =>
+        Math.max(1200, Math.min(preferredMs, remainingBudgetMs()));
+
+      if (cachedIp && remainingBudgetMs() > 1500) {
         try {
+          const t = boundedTimeout(PROXY_DIRECT_TIMEOUT_MS);
           const cachedRes = isKnownH2Host
             ? await fetchProxyViaHttp2(
                 url,
@@ -997,9 +1006,9 @@ async function startServer() {
                 redirect,
                 8,
                 cachedIp,
-                PROXY_DIRECT_TIMEOUT_MS,
+                t,
               )
-            : await fetchProxyViaHttp1(cachedIp, '', PROXY_DIRECT_TIMEOUT_MS);
+            : await fetchProxyViaHttp1(cachedIp, '', t);
           keepPreferredResponse(cachedRes);
         } catch (err) {
           lastError = err;
@@ -1010,7 +1019,7 @@ async function startServer() {
         }
       }
 
-      if (!response && isKnownH2Host) {
+      if (!response && isKnownH2Host && remainingBudgetMs() > 1500) {
         try {
           keepPreferredResponse(
             await fetchProxyViaHttp2(
@@ -1021,7 +1030,7 @@ async function startServer() {
               redirect,
               8,
               '',
-              PROXY_DIRECT_TIMEOUT_MS,
+              boundedTimeout(PROXY_DIRECT_TIMEOUT_MS),
             ),
           );
         } catch (err) {
@@ -1029,12 +1038,12 @@ async function startServer() {
         }
       }
 
-      if (isProxyChallengeOrBlocked(response)) {
+      if (isProxyChallengeOrBlocked(response) && remainingBudgetMs() > 1500) {
         try {
           const axiosRes = await fetchProxyViaHttp1(
             '',
             '',
-            PROXY_DIRECT_TIMEOUT_MS,
+            boundedTimeout(PROXY_DIRECT_TIMEOUT_MS),
           );
           keepPreferredResponse(axiosRes);
         } catch (err) {
@@ -1042,6 +1051,7 @@ async function startServer() {
         }
         if (
           !isKnownH2Host &&
+          remainingBudgetMs() > 2000 &&
           (!response ||
             response.status === 426 ||
             response.status === 427 ||
@@ -1057,7 +1067,7 @@ async function startServer() {
               redirect,
               8,
               '',
-              PROXY_DIRECT_TIMEOUT_MS,
+              boundedTimeout(PROXY_DIRECT_TIMEOUT_MS),
             );
             keepPreferredResponse(h2Fallback);
           } catch (err) {
@@ -1066,21 +1076,27 @@ async function startServer() {
         }
       }
 
-      if (isProxyChallengeOrBlocked(response)) {
+      if (isProxyChallengeOrBlocked(response) && remainingBudgetMs() > 3500) {
         const altIps = await resolveAlternateEdgeIps(initialUrlObj.hostname);
-        for (const ip of altIps.slice(0, 4)) {
+        for (const ip of altIps.slice(0, 2)) {
+          if (remainingBudgetMs() < 2000) break;
           let candidate: any;
           try {
-            candidate = await fetchProxyViaHttp1(ip, '', PROXY_ALT_TIMEOUT_MS);
+            candidate = await fetchProxyViaHttp1(
+              ip,
+              '',
+              boundedTimeout(PROXY_ALT_TIMEOUT_MS),
+            );
           } catch (err) {
             lastError = err;
             candidate = undefined;
           }
           if (
-            !candidate ||
-            candidate.status === 426 ||
-            candidate.status === 427 ||
-            candidate.status === 428
+            remainingBudgetMs() > 2000 &&
+            (!candidate ||
+              candidate.status === 426 ||
+              candidate.status === 427 ||
+              candidate.status === 428)
           ) {
             try {
               const h2Candidate = await fetchProxyViaHttp2(
@@ -1091,7 +1107,7 @@ async function startServer() {
                 redirect,
                 8,
                 ip,
-                PROXY_ALT_TIMEOUT_MS,
+                boundedTimeout(PROXY_ALT_TIMEOUT_MS),
               );
               if (!candidate || !isProxyChallengeOrBlocked(h2Candidate)) {
                 candidate = h2Candidate;
@@ -1108,12 +1124,16 @@ async function startServer() {
         }
       }
 
-      if (isProxyChallengeOrBlocked(response) && ENV_STREAM_PROXY_URL) {
+      if (
+        isProxyChallengeOrBlocked(response) &&
+        ENV_STREAM_PROXY_URL &&
+        remainingBudgetMs() > 2500
+      ) {
         try {
           const envProxyCandidate = await fetchProxyViaHttp1(
             '',
             ENV_STREAM_PROXY_URL,
-            PROXY_TUNNEL_TIMEOUT_MS,
+            boundedTimeout(PROXY_TUNNEL_TIMEOUT_MS),
           );
           keepPreferredResponse(envProxyCandidate);
         } catch (err) {
@@ -1123,15 +1143,18 @@ async function startServer() {
 
       const upperMethod = String(method).toUpperCase();
       const shouldTryPublicRelay =
-        upperMethod === 'GET' && isProxyChallengeOrBlocked(response);
+        upperMethod === 'GET' &&
+        isProxyChallengeOrBlocked(response) &&
+        remainingBudgetMs() > 2000;
 
       if (shouldTryPublicRelay) {
+        const relayTimeoutMs = Math.min(2500, Math.max(1200, remainingBudgetMs()));
         try {
           const relayPayload = await Promise.any([
             (async () => {
               const aoRes = await axios.get(
                 `https://api.allorigins.win/get?url=${encodeURIComponent(url)}`,
-                {timeout: 5500, validateStatus: () => true},
+                {timeout: relayTimeoutMs, validateStatus: () => true},
               );
               const contents = aoRes.data?.contents;
               const httpCode = Number(aoRes.data?.status?.http_code || 0);
@@ -1163,7 +1186,7 @@ async function startServer() {
                 `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(url)}`,
                 {
                   responseType: 'arraybuffer',
-                  timeout: 5500,
+                  timeout: relayTimeoutMs,
                   validateStatus: () => true,
                 },
               );
@@ -1192,6 +1215,9 @@ async function startServer() {
               throw new Error(`CodeTabs HTTP ${ctRes.status}`);
             })(),
           ]);
+          console.info(
+            `[Proxy] ${upperMethod} ${logTarget} -> relay ${relayPayload.status} (${Date.now() - PROXY_START}ms)`,
+          );
           res.json(relayPayload);
           return;
         } catch {
@@ -1201,7 +1227,8 @@ async function startServer() {
 
       if (!response) {
         throw (
-          lastError || new Error(`Upstream request timed out or failed for ${url}`)
+          lastError ||
+          new Error(`Upstream request timed out or failed for ${logTarget}`)
         );
       }
 
@@ -1228,6 +1255,13 @@ async function startServer() {
         ? response.data
         : Buffer.from(response.data || []);
 
+      const elapsedMs = Date.now() - PROXY_START;
+      if (elapsedMs > 2500 || Number(response.status || 0) >= 400) {
+        console.info(
+          `[Proxy] ${upperMethod} ${logTarget} -> ${response.status} (${elapsedMs}ms)`,
+        );
+      }
+
       res.json({
         status: response.status,
         statusText: response.statusText || '',
@@ -1236,6 +1270,20 @@ async function startServer() {
         bodyBase64: rawBuffer.toString('base64'),
       });
     } catch (error: any) {
+      const target =
+        typeof req.body?.url === 'string'
+          ? (() => {
+              try {
+                const u = new URL(req.body.url);
+                return `${u.origin}${u.pathname}`;
+              } catch {
+                return 'invalid-url';
+              }
+            })()
+          : 'missing-url';
+      console.warn(
+        `[Proxy] FAIL ${String(req.body?.method || 'GET').toUpperCase()} ${target} -> ${error?.message || 'Proxy request failed'}`,
+      );
       res.status(502).json({
         error: error?.message || 'Proxy request failed',
       });
@@ -2129,6 +2177,7 @@ async function startServer() {
         repoName = 'Vega-Web',
         description = 'Vega Web — Exact web browser version of the Vega streaming application',
         isPrivate = false,
+        commitMessage,
       } = req.body || {};
 
       const cleanToken = String(token || process.env.GITHUB_TOKEN || '').trim();
@@ -2253,6 +2302,7 @@ async function startServer() {
         '.git',
         '.DS_Store',
         '.vega-ref',
+        '.aistudio',
       ]);
 
       const rawFiles: Array<{
@@ -2354,7 +2404,8 @@ async function startServer() {
         `https://api.github.com/repos/${authedLogin}/${sanitizedRepo}/git/commits`,
         {
           message:
-            'feat: Vega Web application with Vega Browser Player & Provider Runtime',
+            (typeof commitMessage === 'string' && commitMessage.trim()) ||
+            'fix: resolve infinite loading across providers, mobile hosts, and proxy timeouts',
           tree: treeRes.data.sha,
           parents: [latestCommitSha],
         },

@@ -7,6 +7,12 @@ import axios, {
 import * as cheerio from 'cheerio';
 import {getBaseUrl, getEnrichedUrlsMap} from '../providers/getBaseUrl';
 import {
+  debugLogFailure,
+  debugLogStart,
+  debugLogSuccess,
+  sanitizeUrlForLog,
+} from '../debugLogger';
+import {
   providerKvStorage,
   providerCookieStorage,
   extensionStorage,
@@ -329,20 +335,136 @@ function buildBrowserSafeHeaders(
 
 let edgeProxyUnsupported = false;
 
-function withTimeoutSignal(
+export interface RemoteBackendDiagnosticState {
+  status: 'unknown' | 'ok' | 'unconfigured' | 'suspended' | 'unreachable';
+  endpoint: string;
+  checkedAt: number;
+  message?: string;
+}
+
+const BACKEND_FAILURE_COOLDOWN_MS = 20000;
+const RELAY_FAILURE_COOLDOWN_MS = 20000;
+
+let remoteBackendState: RemoteBackendDiagnosticState = {
+  status: 'unknown',
+  endpoint: '',
+  checkedAt: 0,
+};
+let lastPublicRelayFailureAt = 0;
+
+export function getRemoteBackendDiagnosticState(): RemoteBackendDiagnosticState {
+  const isStatic = isStaticOrGitHubPagesHost();
+  const configured = settingsStorage.getRemoteBackendUrl();
+  if (isStatic && !configured) {
+    return {
+      status: 'unconfigured',
+      endpoint: '',
+      checkedAt: Date.now(),
+      message:
+        'No remote proxy backend is configured for this static host. Configure one in Settings → API & Stream Backend.',
+    };
+  }
+  return {...remoteBackendState};
+}
+
+export function resetRemoteBackendDiagnosticState(): void {
+  remoteBackendState = {
+    status: 'unknown',
+    endpoint: settingsStorage.getRemoteBackendUrl(),
+    checkedAt: 0,
+  };
+  lastPublicRelayFailureAt = 0;
+  edgeProxyUnsupported = false;
+}
+
+export function createLinkedTimeoutSignal(
   parent: AbortSignal | undefined,
   ms: number,
-): AbortSignal {
-  const timeoutSig =
-    typeof AbortSignal !== 'undefined' && 'timeout' in AbortSignal
-      ? AbortSignal.timeout(ms)
-      : undefined;
-  if (!timeoutSig) return parent as AbortSignal;
-  if (!parent) return timeoutSig;
-  if ('any' in AbortSignal) {
-    return (AbortSignal as any).any([parent, timeoutSig]);
+): {signal: AbortSignal; cleanup: () => void} {
+  const controller = new AbortController();
+  const safeMs = Math.max(250, Math.floor(ms));
+
+  if (parent?.aborted) {
+    controller.abort((parent as any).reason || new Error('Request aborted'));
+    return {signal: controller.signal, cleanup: () => {}};
   }
-  return parent;
+
+  const onParentAbort = () => {
+    controller.abort((parent as any)?.reason || new Error('Request aborted'));
+  };
+
+  if (parent) {
+    parent.addEventListener('abort', onParentAbort, {once: true});
+  }
+
+  const timer = globalThis.setTimeout(() => {
+    controller.abort(new Error(`Request timed out after ${safeMs}ms`));
+  }, safeMs);
+
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      globalThis.clearTimeout(timer);
+      if (parent) {
+        parent.removeEventListener('abort', onParentAbort);
+      }
+    },
+  };
+}
+
+function runWithTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  label: string,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject(
+      (signal as any).reason instanceof Error
+        ? (signal as any).reason
+        : new Error(`${label} aborted`),
+    );
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      globalThis.clearTimeout(timer);
+      reject(
+        (signal as any)?.reason instanceof Error
+          ? (signal as any).reason
+          : new Error(`${label} aborted`),
+      );
+    };
+    const timer = globalThis.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener('abort', onAbort);
+      reject(new Error(`${label} timed out after ${Math.round(timeoutMs / 1000)}s`));
+    }, timeoutMs);
+
+    if (signal) {
+      signal.addEventListener('abort', onAbort, {once: true});
+    }
+
+    promise.then(
+      val => {
+        if (settled) return;
+        settled = true;
+        globalThis.clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      err => {
+        if (settled) return;
+        settled = true;
+        globalThis.clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
 export async function proxyFetch(
@@ -365,6 +487,15 @@ export async function proxyFetch(
 }> {
   const method = (init?.method || 'GET').toUpperCase();
   const headers: Record<string, string> = {...(init?.headers || {})};
+  const safeLogUrl = sanitizeUrlForLog(url);
+  const startedAt = debugLogStart('proxyFetch', safeLogUrl, {
+    provider: author,
+    method,
+  });
+
+  const overallBudgetMs = isCorsSafeDirectHost(url) ? 10000 : 21000;
+  const deadline = Date.now() + overallBudgetMs;
+  const remainingMs = () => Math.max(0, deadline - Date.now());
 
   const storedCookie = getCookiesForUrl(author, url);
   if (storedCookie) {
@@ -380,8 +511,6 @@ export async function proxyFetch(
 
   // 1. Fast path for CORS-enabled public hosts (GitHub Raw, JSDelivr, GitHub Pages, TMDB, Cinemeta)
   if (method === 'GET' && isCorsSafeDirectHost(url) && !storedCookie) {
-    // Only apply Zenda-Cross + Punisher mirror enrichment specifically for Zenda-Cross urls.json.
-    // Custom sources (e.g. rahul882213/vega-providers-toonworld) must fetch their own real urls.json untouched.
     const isZendaUrlsJson =
       /raw\.githubusercontent\.com\/zenda-cross\/vega-providers\//i.test(url) &&
       url.endsWith('/urls.json');
@@ -391,6 +520,10 @@ export async function proxyFetch(
         if (enrichedMap && Object.keys(enrichedMap).length > 0) {
           const patchedText = JSON.stringify(enrichedMap);
           const patchedBytes = new TextEncoder().encode(patchedText);
+          debugLogSuccess('proxyFetch:enrichedUrls', safeLogUrl, startedAt, {
+            provider: author,
+            status: 200,
+          });
           return {
             status: 200,
             statusText: 'OK',
@@ -405,6 +538,10 @@ export async function proxyFetch(
       }
     }
 
+    const directTimeout = createLinkedTimeoutSignal(
+      init?.signal,
+      Math.min(8500, remainingMs()),
+    );
     try {
       const cleanHeaders = buildBrowserSafeHeaders(headers, true);
       const directRes = await fetch(url, {
@@ -412,13 +549,20 @@ export async function proxyFetch(
         headers:
           Object.keys(cleanHeaders).length > 0 ? cleanHeaders : undefined,
         cache: 'no-store',
-        signal: withTimeoutSignal(init?.signal, 10000),
+        signal: directTimeout.signal,
       });
       if (directRes.ok || directRes.status === 404) {
-        return await responseToProxyResult(directRes, url);
+        const result = await responseToProxyResult(directRes, url);
+        debugLogSuccess('proxyFetch:directCors', safeLogUrl, startedAt, {
+          provider: author,
+          status: result.status,
+        });
+        return result;
       }
     } catch {
       // Fall through to proxy endpoints if direct fetch is blocked
+    } finally {
+      directTimeout.cleanup();
     }
   }
 
@@ -441,15 +585,26 @@ export async function proxyFetch(
   const isStaticHost = isStaticOrGitHubPagesHost();
   const remoteBackend = settingsStorage.getRemoteBackendUrl();
 
+  const shouldSkipKnownDeadRemote =
+    isStaticHost &&
+    Boolean(remoteBackend) &&
+    remoteBackendState.endpoint === remoteBackend &&
+    (remoteBackendState.status === 'suspended' ||
+      remoteBackendState.status === 'unreachable') &&
+    Date.now() - remoteBackendState.checkedAt < BACKEND_FAILURE_COOLDOWN_MS;
+
   const proxyEndpoints = isStaticHost
-    ? remoteBackend
+    ? remoteBackend && !shouldSkipKnownDeadRemote
       ? [`${remoteBackend}/api/proxy`]
       : []
     : remoteBackend
       ? ['/api/proxy', `${remoteBackend}/api/proxy`]
       : ['/api/proxy'];
 
-  const edgeEndpoint = remoteBackend ? `${remoteBackend}/api/edge-proxy` : '';
+  const edgeEndpoint =
+    remoteBackend && !shouldSkipKnownDeadRemote
+      ? `${remoteBackend}/api/edge-proxy`
+      : '';
 
   let blockedResult: {
     status: number;
@@ -462,63 +617,131 @@ export async function proxyFetch(
 
   const attemptErrors: string[] = [];
 
-  const tryProxyEndpoint = async (endpoint: string) => {
-    const isRemote = endpoint.startsWith('http');
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: proxyPayload,
-      signal: withTimeoutSignal(init?.signal, isRemote ? 28000 : 24000),
-    });
+  if (isStaticHost && !remoteBackend) {
+    attemptErrors.push('No remote proxy backend configured for static host');
+  } else if (shouldSkipKnownDeadRemote) {
+    attemptErrors.push(
+      remoteBackendState.message ||
+        `Remote backend (${remoteBackend}) recently returned ${remoteBackendState.status}`,
+    );
+  }
 
-    const contentType = (res.headers.get('content-type') || '').toLowerCase();
-    if (
-      endpoint.endsWith('/api/edge-proxy') &&
-      (res.status === 404 || !contentType.includes('application/json'))
-    ) {
-      edgeProxyUnsupported = true;
+  const tryProxyEndpoint = async (endpoint: string) => {
+    if (remainingMs() <= 500 || init?.signal?.aborted) {
       return {skip: true as const};
     }
+    const isRemote = endpoint.startsWith('http');
+    const timeoutCap = Math.min(isRemote ? 17500 : 17500, remainingMs());
+    const linked = createLinkedTimeoutSignal(init?.signal, timeoutCap);
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: proxyPayload,
+        signal: linked.signal,
+      });
 
-    if (res.ok && contentType.includes('application/json')) {
-      const data = await res.json();
-      if (data && typeof data.status === 'number') {
-        const responseHeaders: Record<string, string> = data.headers || {};
-        if (responseHeaders['set-cookie']) {
-          storeSetCookieForUrl(
-            author,
-            data.url || url,
-            responseHeaders['set-cookie'],
-          );
-        }
-
-        const bodyBytes = base64ToUint8(data.bodyBase64 || '');
-        const bodyText = decodeBase64ToUtf8(data.bodyBase64 || '');
-
-        const parsedResult = {
-          status: data.status,
-          statusText: data.statusText || '',
-          url: data.url || url,
-          headers: responseHeaders,
-          bodyBytes,
-          bodyText,
-        };
-
-        const isCfBlocked =
-          data.status === 403 ||
-          data.status === 429 ||
-          data.status === 503 ||
-          String(responseHeaders['cf-mitigated'] || '').includes('challenge') ||
-          isWafChallengeHtml(bodyText);
-
-        return {skip: false as const, isCfBlocked, parsedResult};
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      if (
+        endpoint.endsWith('/api/edge-proxy') &&
+        (res.status === 404 || !contentType.includes('application/json'))
+      ) {
+        edgeProxyUnsupported = true;
+        return {skip: true as const};
       }
+
+      if (res.ok && contentType.includes('application/json')) {
+        const data = await res.json();
+        if (data && typeof data.status === 'number') {
+          if (isRemote && remoteBackend) {
+            remoteBackendState = {
+              status: 'ok',
+              endpoint: remoteBackend,
+              checkedAt: Date.now(),
+            };
+          }
+          const responseHeaders: Record<string, string> = data.headers || {};
+          if (responseHeaders['set-cookie']) {
+            storeSetCookieForUrl(
+              author,
+              data.url || url,
+              responseHeaders['set-cookie'],
+            );
+          }
+
+          const bodyBytes = base64ToUint8(data.bodyBase64 || '');
+          const bodyText = decodeBase64ToUtf8(data.bodyBase64 || '');
+
+          const parsedResult = {
+            status: data.status,
+            statusText: data.statusText || '',
+            url: data.url || url,
+            headers: responseHeaders,
+            bodyBytes,
+            bodyText,
+          };
+
+          const isCfBlocked =
+            data.status === 403 ||
+            data.status === 429 ||
+            data.status === 503 ||
+            String(responseHeaders['cf-mitigated'] || '').includes(
+              'challenge',
+            ) ||
+            isWafChallengeHtml(bodyText);
+
+          return {skip: false as const, isCfBlocked, parsedResult};
+        }
+      }
+
+      // Detect suspended/unavailable remote backend (e.g. Render HTTP 503 suspended)
+      let errText = '';
+      try {
+        if (!contentType.includes('application/json')) {
+          errText = (await res.text()).slice(0, 400);
+        }
+      } catch {
+        // Ignore read error
+      }
+      const isSuspended =
+        res.status === 503 &&
+        (/suspend/i.test(errText) ||
+          /render/i.test(res.headers.get('x-render-routing') || ''));
+
+      if (isRemote && remoteBackend && (res.status === 503 || res.status === 502 || res.status === 404)) {
+        remoteBackendState = {
+          status: isSuspended ? 'suspended' : 'unreachable',
+          endpoint: remoteBackend,
+          checkedAt: Date.now(),
+          message: isSuspended
+            ? `Remote backend (${remoteBackend}) is suspended (HTTP 503)`
+            : `Remote backend (${remoteBackend}) returned HTTP ${res.status}`,
+        };
+      }
+
+      attemptErrors.push(
+        isSuspended
+          ? `${endpoint} -> HTTP 503 (Service Suspended)`
+          : `${endpoint} -> HTTP ${res.status}`,
+      );
+      return {skip: true as const};
+    } catch (err: any) {
+      if (isRemote && remoteBackend && !init?.signal?.aborted) {
+        remoteBackendState = {
+          status: 'unreachable',
+          endpoint: remoteBackend,
+          checkedAt: Date.now(),
+          message: `Remote backend (${remoteBackend}) unreachable: ${err?.message || 'network error'}`,
+        };
+      }
+      throw err;
+    } finally {
+      linked.cleanup();
     }
-    attemptErrors.push(`${endpoint} -> HTTP ${res.status}`);
-    return {skip: true as const};
   };
 
   for (const endpoint of proxyEndpoints) {
+    if (remainingMs() <= 500 || init?.signal?.aborted) break;
     try {
       const outcome = await tryProxyEndpoint(endpoint);
       if (outcome.skip) continue;
@@ -529,6 +752,10 @@ export async function proxyFetch(
         );
         continue;
       }
+      debugLogSuccess('proxyFetch:proxy', safeLogUrl, startedAt, {
+        provider: author,
+        status: outcome.parsedResult.status,
+      });
       return outcome.parsedResult;
     } catch (err: any) {
       attemptErrors.push(
@@ -538,11 +765,20 @@ export async function proxyFetch(
   }
 
   // Fallback to secondary /api/edge-proxy endpoint on remote backend if configured
-  if (!edgeProxyUnsupported && edgeEndpoint) {
+  if (
+    !edgeProxyUnsupported &&
+    edgeEndpoint &&
+    remainingMs() > 1500 &&
+    !init?.signal?.aborted
+  ) {
     try {
       const edgeOutcome = await tryProxyEndpoint(edgeEndpoint);
       if (!edgeOutcome.skip) {
         if (!edgeOutcome.isCfBlocked) {
+          debugLogSuccess('proxyFetch:edgeProxy', safeLogUrl, startedAt, {
+            provider: author,
+            status: edgeOutcome.parsedResult.status,
+          });
           return edgeOutcome.parsedResult;
         }
         blockedResult = edgeOutcome.parsedResult;
@@ -559,44 +795,67 @@ export async function proxyFetch(
   }
 
   // 3. Fallback A: Direct browser fetch (works when target server sends Access-Control-Allow-Origin)
-  const safeBrowserHeaders = buildBrowserSafeHeaders(headers, true);
-  const directBody: BodyInit | undefined =
-    method !== 'GET' && method !== 'HEAD' && init?.body
-      ? typeof init.body === 'string'
-        ? init.body
-        : (init.body as unknown as BodyInit)
-      : undefined;
+  if (remainingMs() > 800 && !init?.signal?.aborted) {
+    const safeBrowserHeaders = buildBrowserSafeHeaders(headers, true);
+    const directBody: BodyInit | undefined =
+      method !== 'GET' && method !== 'HEAD' && init?.body
+        ? typeof init.body === 'string'
+          ? init.body
+          : (init.body as unknown as BodyInit)
+        : undefined;
 
-  try {
-    const directRes = await fetch(url, {
-      method,
-      headers:
-        Object.keys(safeBrowserHeaders).length > 0
-          ? safeBrowserHeaders
-          : undefined,
-      body: directBody,
-      cache: 'no-store',
-      signal: withTimeoutSignal(init?.signal, 5000),
-    });
-    if (
-      directRes.status !== 403 &&
-      directRes.status !== 429 &&
-      directRes.status !== 503
-    ) {
-      return await responseToProxyResult(directRes, url);
+    const directFallbackTimeout = createLinkedTimeoutSignal(
+      init?.signal,
+      Math.min(4500, remainingMs()),
+    );
+    try {
+      const directRes = await fetch(url, {
+        method,
+        headers:
+          Object.keys(safeBrowserHeaders).length > 0
+            ? safeBrowserHeaders
+            : undefined,
+        body: directBody,
+        cache: 'no-store',
+        signal: directFallbackTimeout.signal,
+      });
+      if (
+        directRes.status !== 403 &&
+        directRes.status !== 429 &&
+        directRes.status !== 503
+      ) {
+        const result = await responseToProxyResult(directRes, url);
+        debugLogSuccess('proxyFetch:directFallback', safeLogUrl, startedAt, {
+          provider: author,
+          status: result.status,
+        });
+        return result;
+      }
+    } catch {
+      // Target blocked direct browser CORS; continue to public CORS relays if available
+    } finally {
+      directFallbackTimeout.cleanup();
     }
-  } catch {
-    // Target blocked direct browser CORS; continue to public CORS proxies
   }
 
-  // 4. Fallback B: Parallel CORS Relays with tight 6s cap (avoids 24s+ sequential stalls on hard 403s)
+  // 4. Fallback B: Parallel CORS Relays with tight 2.5s cap + failure cooldown
   let lastError: Error | null = null;
-  if (method === 'GET') {
-    const relaySig = withTimeoutSignal(init?.signal, 6000);
+  const relaysRecentlyFailed =
+    Date.now() - lastPublicRelayFailureAt < RELAY_FAILURE_COOLDOWN_MS;
+  if (
+    method === 'GET' &&
+    !relaysRecentlyFailed &&
+    remainingMs() > 1000 &&
+    !init?.signal?.aborted
+  ) {
+    const relayTimeout = createLinkedTimeoutSignal(
+      init?.signal,
+      Math.min(2500, remainingMs()),
+    );
     const tryAllOriginsJson = async () => {
       const aoRes = await fetch(
         `https://api.allorigins.win/get?url=${encodeURIComponent(url)}`,
-        {signal: relaySig},
+        {signal: relayTimeout.signal},
       );
       if (!aoRes.ok) throw new Error(`AllOrigins HTTP ${aoRes.status}`);
       const aoJson = await aoRes.json();
@@ -629,7 +888,7 @@ export async function proxyFetch(
     const tryRawCorsProxy = async (corsProxyUrl: string) => {
       const corsRes = await fetch(corsProxyUrl, {
         method: 'GET',
-        signal: relaySig,
+        signal: relayTimeout.signal,
       });
       if (corsRes.ok || corsRes.status === 404) {
         const result = await responseToProxyResult(corsRes, url);
@@ -641,7 +900,7 @@ export async function proxyFetch(
     };
 
     try {
-      return await Promise.any([
+      const relayResult = await Promise.any([
         tryAllOriginsJson(),
         tryRawCorsProxy(
           `https://api.allorigins.win/raw?url=${encodeURIComponent(url)}`,
@@ -650,7 +909,13 @@ export async function proxyFetch(
           `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(url)}`,
         ),
       ]);
+      debugLogSuccess('proxyFetch:corsRelay', safeLogUrl, startedAt, {
+        provider: author,
+        status: relayResult.status,
+      });
+      return relayResult;
     } catch (err: any) {
+      lastPublicRelayFailureAt = Date.now();
       const nestedErrors =
         Array.isArray(err?.errors) && err.errors.length > 0
           ? err.errors
@@ -662,22 +927,34 @@ export async function proxyFetch(
       const summary = [...attemptErrors, nestedErrors]
         .filter(Boolean)
         .join(' | ');
-      lastError = new Error(summary || `Failed to fetch ${url}`);
+      lastError = new Error(summary || `Failed to fetch ${safeLogUrl}`);
+    } finally {
+      relayTimeout.cleanup();
     }
   }
 
   if (blockedResult) {
+    debugLogFailure(
+      'proxyFetch:blocked',
+      safeLogUrl,
+      startedAt,
+      `HTTP ${blockedResult.status}`,
+      {provider: author},
+    );
     return blockedResult;
   }
 
-  throw (
+  const finalError =
     lastError ||
     new Error(
       attemptErrors.length > 0
-        ? `Failed to fetch ${url}: ${attemptErrors.join(' | ')}`
-        : `Failed to fetch ${url} via proxy and CORS fallbacks`,
-    )
-  );
+        ? attemptErrors.join(' | ')
+        : `Failed to fetch ${safeLogUrl} via proxy and CORS fallbacks`,
+    );
+  debugLogFailure('proxyFetch', safeLogUrl, startedAt, finalError, {
+    provider: author,
+  });
+  throw finalError;
 }
 
 function createProviderFetchFunction(author: string) {
@@ -1379,28 +1656,48 @@ export async function runProviderCatalog(
   code: string,
   providerValue: string,
   sourceAuthor?: string,
+  signal?: AbortSignal,
 ): Promise<{catalog: Catalog[]; genres: Catalog[]}> {
-  const mod = executeProviderModuleCode(code, providerValue, sourceAuthor);
-  const providerContext = createProviderContext(providerValue, sourceAuthor);
+  const startedAt = debugLogStart('providerCatalog', providerValue);
+  try {
+    const mod = executeProviderModuleCode(code, providerValue, sourceAuthor);
+    const providerContext = createProviderContext(providerValue, sourceAuthor);
 
-  let catalog: Catalog[] = [];
-  let genres: Catalog[] = [];
+    let catalog: Catalog[] = [];
+    let genres: Catalog[] = [];
 
-  if (Array.isArray(mod.catalog)) {
-    catalog = mod.catalog;
-  } else if (typeof mod.catalog === 'function') {
-    const res = await mod.catalog({providerValue, providerContext});
-    if (Array.isArray(res)) catalog = res;
+    if (Array.isArray(mod.catalog)) {
+      catalog = mod.catalog;
+    } else if (typeof mod.catalog === 'function') {
+      const res = await runWithTimeout(
+        Promise.resolve(mod.catalog({providerValue, providerContext})),
+        12000,
+        `${providerValue} catalog`,
+        signal,
+      );
+      if (Array.isArray(res)) catalog = res;
+    }
+
+    if (Array.isArray(mod.genres)) {
+      genres = mod.genres;
+    } else if (typeof mod.genres === 'function') {
+      const res = await runWithTimeout(
+        Promise.resolve(mod.genres({providerValue, providerContext})),
+        12000,
+        `${providerValue} genres`,
+        signal,
+      );
+      if (Array.isArray(res)) genres = res;
+    }
+
+    debugLogSuccess('providerCatalog', providerValue, startedAt, {
+      categories: catalog.length,
+    });
+    return {catalog, genres};
+  } catch (err) {
+    debugLogFailure('providerCatalog', providerValue, startedAt, err);
+    throw err;
   }
-
-  if (Array.isArray(mod.genres)) {
-    genres = mod.genres;
-  } else if (typeof mod.genres === 'function') {
-    const res = await mod.genres({providerValue, providerContext});
-    if (Array.isArray(res)) genres = res;
-  }
-
-  return {catalog, genres};
 }
 
 function filterValidProviderPosts(posts: Post[]): Post[] {
@@ -1433,26 +1730,49 @@ export async function runProviderPosts(
     sourceAuthor?: string;
   },
 ): Promise<Post[]> {
-  const mod = executeProviderModuleCode(
-    code,
-    params.providerValue,
-    params.sourceAuthor,
-  );
-  if (typeof mod.getPosts !== 'function') {
-    throw new Error(`getPosts not found in ${params.providerValue}`);
-  }
-  const providerContext = createProviderContext(
-    params.providerValue,
-    params.sourceAuthor,
-  );
-  const res = await mod.getPosts({
+  const startedAt = debugLogStart('providerPosts', params.providerValue, {
     filter: params.filter,
     page: params.page,
-    providerValue: params.providerValue,
-    signal: params.signal || new AbortController().signal,
-    providerContext,
   });
-  return Array.isArray(res) ? filterValidProviderPosts(res) : [];
+  try {
+    const mod = executeProviderModuleCode(
+      code,
+      params.providerValue,
+      params.sourceAuthor,
+    );
+    if (typeof mod.getPosts !== 'function') {
+      throw new Error(`getPosts not found in ${params.providerValue}`);
+    }
+    const providerContext = createProviderContext(
+      params.providerValue,
+      params.sourceAuthor,
+    );
+    const res = await runWithTimeout(
+      Promise.resolve(
+        mod.getPosts({
+          filter: params.filter,
+          page: params.page,
+          providerValue: params.providerValue,
+          signal: params.signal || new AbortController().signal,
+          providerContext,
+        }),
+      ),
+      22000,
+      `${params.providerValue} getPosts(${params.filter})`,
+      params.signal,
+    );
+    const normalized = Array.isArray(res) ? filterValidProviderPosts(res) : [];
+    debugLogSuccess('providerPosts', params.providerValue, startedAt, {
+      filter: params.filter,
+      count: normalized.length,
+    });
+    return normalized;
+  } catch (err) {
+    debugLogFailure('providerPosts', params.providerValue, startedAt, err, {
+      filter: params.filter,
+    });
+    throw err;
+  }
 }
 
 export async function runProviderSearchPosts(
@@ -1465,26 +1785,46 @@ export async function runProviderSearchPosts(
     sourceAuthor?: string;
   },
 ): Promise<Post[]> {
-  const mod = executeProviderModuleCode(
-    code,
-    params.providerValue,
-    params.sourceAuthor,
-  );
-  if (typeof mod.getSearchPosts !== 'function') {
-    throw new Error(`getSearchPosts not found in ${params.providerValue}`);
-  }
-  const providerContext = createProviderContext(
-    params.providerValue,
-    params.sourceAuthor,
-  );
-  const res = await mod.getSearchPosts({
-    searchQuery: params.searchQuery,
+  const startedAt = debugLogStart('providerSearch', params.providerValue, {
+    query: params.searchQuery,
     page: params.page,
-    providerValue: params.providerValue,
-    signal: params.signal || new AbortController().signal,
-    providerContext,
   });
-  return Array.isArray(res) ? filterValidProviderPosts(res) : [];
+  try {
+    const mod = executeProviderModuleCode(
+      code,
+      params.providerValue,
+      params.sourceAuthor,
+    );
+    if (typeof mod.getSearchPosts !== 'function') {
+      throw new Error(`getSearchPosts not found in ${params.providerValue}`);
+    }
+    const providerContext = createProviderContext(
+      params.providerValue,
+      params.sourceAuthor,
+    );
+    const res = await runWithTimeout(
+      Promise.resolve(
+        mod.getSearchPosts({
+          searchQuery: params.searchQuery,
+          page: params.page,
+          providerValue: params.providerValue,
+          signal: params.signal || new AbortController().signal,
+          providerContext,
+        }),
+      ),
+      22000,
+      `${params.providerValue} getSearchPosts`,
+      params.signal,
+    );
+    const normalized = Array.isArray(res) ? filterValidProviderPosts(res) : [];
+    debugLogSuccess('providerSearch', params.providerValue, startedAt, {
+      count: normalized.length,
+    });
+    return normalized;
+  } catch (err) {
+    debugLogFailure('providerSearch', params.providerValue, startedAt, err);
+    throw err;
+  }
 }
 
 export async function runProviderMeta(
@@ -1496,24 +1836,41 @@ export async function runProviderMeta(
     sourceAuthor?: string;
   },
 ): Promise<Info> {
-  const mod = executeProviderModuleCode(
-    code,
-    params.provider,
-    params.sourceAuthor,
-  );
-  if (typeof mod.getMeta !== 'function') {
-    throw new Error(`getMeta not found in ${params.provider}`);
+  const startedAt = debugLogStart('providerMeta', params.provider);
+  try {
+    const mod = executeProviderModuleCode(
+      code,
+      params.provider,
+      params.sourceAuthor,
+    );
+    if (typeof mod.getMeta !== 'function') {
+      throw new Error(`getMeta not found in ${params.provider}`);
+    }
+    const providerContext = createProviderContext(
+      params.provider,
+      params.sourceAuthor,
+    );
+    const res = await runWithTimeout(
+      Promise.resolve(
+        mod.getMeta({
+          link: params.link,
+          provider: params.provider,
+          signal: params.signal || new AbortController().signal,
+          providerContext,
+        }),
+      ),
+      22000,
+      `${params.provider} getMeta`,
+      params.signal,
+    );
+    debugLogSuccess('providerMeta', params.provider, startedAt, {
+      title: res?.title,
+    });
+    return res;
+  } catch (err) {
+    debugLogFailure('providerMeta', params.provider, startedAt, err);
+    throw err;
   }
-  const providerContext = createProviderContext(
-    params.provider,
-    params.sourceAuthor,
-  );
-  return await mod.getMeta({
-    link: params.link,
-    provider: params.provider,
-    signal: params.signal || new AbortController().signal,
-    providerContext,
-  });
 }
 
 export async function runProviderEpisodes(
@@ -1525,24 +1882,41 @@ export async function runProviderEpisodes(
     sourceAuthor?: string;
   },
 ): Promise<EpisodeLink[]> {
-  const mod = executeProviderModuleCode(
-    code,
-    params.providerValue,
-    params.sourceAuthor,
-  );
-  if (typeof mod.getEpisodes !== 'function') {
-    throw new Error(`getEpisodes not found in ${params.providerValue}`);
+  const startedAt = debugLogStart('providerEpisodes', params.providerValue);
+  try {
+    const mod = executeProviderModuleCode(
+      code,
+      params.providerValue,
+      params.sourceAuthor,
+    );
+    if (typeof mod.getEpisodes !== 'function') {
+      throw new Error(`getEpisodes not found in ${params.providerValue}`);
+    }
+    const providerContext = createProviderContext(
+      params.providerValue,
+      params.sourceAuthor,
+    );
+    const res = await runWithTimeout(
+      Promise.resolve(
+        mod.getEpisodes({
+          url: params.url,
+          signal: params.signal || new AbortController().signal,
+          providerContext,
+        }),
+      ),
+      22000,
+      `${params.providerValue} getEpisodes`,
+      params.signal,
+    );
+    const normalized = Array.isArray(res) ? res : [];
+    debugLogSuccess('providerEpisodes', params.providerValue, startedAt, {
+      count: normalized.length,
+    });
+    return normalized;
+  } catch (err) {
+    debugLogFailure('providerEpisodes', params.providerValue, startedAt, err);
+    throw err;
   }
-  const providerContext = createProviderContext(
-    params.providerValue,
-    params.sourceAuthor,
-  );
-  const res = await mod.getEpisodes({
-    url: params.url,
-    signal: params.signal || new AbortController().signal,
-    providerContext,
-  });
-  return Array.isArray(res) ? res : [];
 }
 
 async function normalizeStreamResults(raw: unknown): Promise<Stream[]> {
@@ -1606,26 +1980,45 @@ export async function runProviderStream(
     sourceAuthor?: string;
   },
 ): Promise<Stream[]> {
-  const mod = executeProviderModuleCode(
-    code,
-    params.providerValue,
-    params.sourceAuthor,
-  );
-  if (typeof mod.getStream !== 'function') {
-    throw new Error(`getStream not found in ${params.providerValue}`);
-  }
-  const providerContext = createProviderContext(
-    params.providerValue,
-    params.sourceAuthor,
-  );
-  const res = await mod.getStream({
-    link: params.link,
+  const startedAt = debugLogStart('providerStream', params.providerValue, {
     type: params.type,
-    isDownload: Boolean(params.isDownload),
-    signal: params.signal || new AbortController().signal,
-    providerContext,
   });
-  return await normalizeStreamResults(res);
+  try {
+    const mod = executeProviderModuleCode(
+      code,
+      params.providerValue,
+      params.sourceAuthor,
+    );
+    if (typeof mod.getStream !== 'function') {
+      throw new Error(`getStream not found in ${params.providerValue}`);
+    }
+    const providerContext = createProviderContext(
+      params.providerValue,
+      params.sourceAuthor,
+    );
+    const res = await runWithTimeout(
+      Promise.resolve(
+        mod.getStream({
+          link: params.link,
+          type: params.type,
+          isDownload: Boolean(params.isDownload),
+          signal: params.signal || new AbortController().signal,
+          providerContext,
+        }),
+      ),
+      30000,
+      `${params.providerValue} getStream`,
+      params.signal,
+    );
+    const normalized = await normalizeStreamResults(res);
+    debugLogSuccess('providerStream', params.providerValue, startedAt, {
+      streams: normalized.length,
+    });
+    return normalized;
+  } catch (err) {
+    debugLogFailure('providerStream', params.providerValue, startedAt, err);
+    throw err;
+  }
 }
 
 export async function runProviderSettingsSchema(

@@ -8,6 +8,7 @@ import {
   Stream,
 } from '../providers/types';
 import {extensionStorage, providerKvStorage} from '../storage';
+import {extensionManager} from './ExtensionManager';
 import {
   runProviderCatalog,
   runProviderEpisodes,
@@ -44,6 +45,23 @@ export class ProviderManager {
     };
   }
 
+  private async ensureModuleLoaded(
+    providerValue: string,
+    sourceAuthor?: string,
+  ) {
+    const current = this.getProviderModule(providerValue, sourceAuthor);
+    if (
+      current.module?.modules.posts &&
+      current.module?.modules.meta &&
+      current.module?.modules.stream &&
+      current.module?.modules.catalog
+    ) {
+      return current;
+    }
+    await extensionManager.ensureProviderLoaded(providerValue, current.author);
+    return this.getProviderModule(providerValue, current.author);
+  }
+
   getCatalog({
     providerValue,
     sourceAuthor,
@@ -75,31 +93,30 @@ export class ProviderManager {
   async getCatalogAsync({
     providerValue,
     sourceAuthor,
+    signal,
   }: {
     providerValue: string;
     sourceAuthor?: string;
+    signal?: AbortSignal;
   }): Promise<Catalog[]> {
     const syncCatalog = this.getCatalog({providerValue, sourceAuthor});
     if (syncCatalog.length > 0) {
       return syncCatalog;
     }
-    const {author, module: catalogModule} = this.getProviderModule(
+    const {author, module: catalogModule} = await this.ensureModuleLoaded(
       providerValue,
       sourceAuthor,
     );
     if (!catalogModule?.modules.catalog) {
-      return [];
+      throw new Error(`Provider module not loaded for ${providerValue}`);
     }
-    try {
-      const res = await runProviderCatalog(
-        catalogModule.modules.catalog,
-        providerValue,
-        author,
-      );
-      return Array.isArray(res.catalog) ? res.catalog : [];
-    } catch {
-      return [];
-    }
+    const res = await runProviderCatalog(
+      catalogModule.modules.catalog,
+      providerValue,
+      author,
+      signal,
+    );
+    return Array.isArray(res.catalog) ? res.catalog : [];
   }
 
   getGenres({
@@ -143,7 +160,7 @@ export class ProviderManager {
     signal: AbortSignal;
     sourceAuthor?: string;
   }): Promise<Post[]> {
-    const {author, module: getPostsModule} = this.getProviderModule(
+    const {author, module: getPostsModule} = await this.ensureModuleLoaded(
       providerValue,
       sourceAuthor,
     );
@@ -172,7 +189,7 @@ export class ProviderManager {
     signal: AbortSignal;
     sourceAuthor?: string;
   }): Promise<Post[]> {
-    const {author, module: getPostsModule} = this.getProviderModule(
+    const {author, module: getPostsModule} = await this.ensureModuleLoaded(
       providerValue,
       sourceAuthor,
     );
@@ -199,7 +216,7 @@ export class ProviderManager {
     signal?: AbortSignal;
     sourceAuthor?: string;
   }): Promise<Info> {
-    const {author, module: getMetaModule} = this.getProviderModule(
+    const {author, module: getMetaModule} = await this.ensureModuleLoaded(
       provider,
       sourceAuthor,
     );
@@ -229,7 +246,7 @@ export class ProviderManager {
     isDownload?: boolean;
     sourceAuthor?: string;
   }): Promise<Stream[]> {
-    const {author, module: getStreamModule} = this.getProviderModule(
+    const {author, module: getStreamModule} = await this.ensureModuleLoaded(
       providerValue,
       sourceAuthor,
     );
@@ -257,10 +274,8 @@ export class ProviderManager {
     signal?: AbortSignal;
     sourceAuthor?: string;
   }): Promise<EpisodeLink[]> {
-    const {author, module: getEpisodeLinksModule} = this.getProviderModule(
-      providerValue,
-      sourceAuthor,
-    );
+    const {author, module: getEpisodeLinksModule} =
+      await this.ensureModuleLoaded(providerValue, sourceAuthor);
     if (!getEpisodeLinksModule?.modules.episodes) {
       throw new Error(
         `No episodes module found for provider: ${providerValue}`,

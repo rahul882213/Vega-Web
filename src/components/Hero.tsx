@@ -13,12 +13,16 @@ interface HeroProps {
 }
 
 const ROTATION_INTERVAL_MS = 8000;
+const EMPTY_HEROES: import('../lib/providers/types').Post[] = [];
 
 export const Hero: React.FC<HeroProps> = ({isLoading}) => {
   const colors = useM3Colors();
   const {navigate, openDrawer} = useVegaNavigation();
-  const {heroes} = useHeroStore();
+  const {heroes, heroProviderValue} = useHeroStore();
   const {provider} = useContentStore();
+
+  const scopedHeroes =
+    heroProviderValue === provider.value ? heroes : EMPTY_HEROES;
 
   const [heroIndex, setHeroIndex] = useState(0);
   const [searchActive, setSearchActive] = useState(false);
@@ -31,17 +35,17 @@ export const Hero: React.FC<HeroProps> = ({isLoading}) => {
 
   useEffect(() => {
     setHeroIndex(0);
-  }, [heroes]);
+  }, [scopedHeroes]);
 
   useEffect(() => {
-    if (heroes.length <= 1 || searchActive) return;
+    if (scopedHeroes.length <= 1 || searchActive) return;
     const timer = setInterval(() => {
-      setHeroIndex(prev => (prev + 1) % heroes.length);
+      setHeroIndex(prev => (prev + 1) % scopedHeroes.length);
     }, ROTATION_INTERVAL_MS);
     return () => clearInterval(timer);
-  }, [heroes.length, searchActive]);
+  }, [scopedHeroes.length, searchActive]);
 
-  const currentHero = heroes[heroIndex] || heroes[0];
+  const currentHero = scopedHeroes[heroIndex] || scopedHeroes[0];
 
   useEffect(() => {
     setImageError(false);

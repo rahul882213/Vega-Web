@@ -78,6 +78,8 @@ const VegaShell: React.FC = () => {
           .then(updated => {
             if (updated) {
               setInstalledProviders(extensionStorage.getInstalledProviders());
+              queryClient.invalidateQueries({queryKey: ['homeCatalog']});
+              queryClient.invalidateQueries({queryKey: ['homeCategory']});
               queryClient.invalidateQueries({queryKey: ['homePageData']});
               queryClient.invalidateQueries({queryKey: ['contentMeta']});
               queryClient.invalidateQueries({queryKey: ['stream']});

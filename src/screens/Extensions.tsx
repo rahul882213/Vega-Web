@@ -249,6 +249,8 @@ export const Extensions: React.FC = () => {
       if (!activeExtensionProvider?.value) {
         setActiveExtensionProvider(provider);
       }
+      await queryClient.invalidateQueries({queryKey: ['homeCatalog']});
+      await queryClient.invalidateQueries({queryKey: ['homeCategory']});
       await queryClient.invalidateQueries({queryKey: ['homePageData']});
     } catch (err) {
       showAppDialog({
@@ -278,6 +280,8 @@ export const Extensions: React.FC = () => {
           );
           if (refreshed) setActiveExtensionProvider(refreshed);
         }
+        await queryClient.invalidateQueries({queryKey: ['homeCatalog']});
+        await queryClient.invalidateQueries({queryKey: ['homeCategory']});
         await queryClient.invalidateQueries({queryKey: ['homePageData']});
       }
     } finally {
@@ -366,6 +370,8 @@ export const Extensions: React.FC = () => {
         }
       }
       setInstalledProviders(extensionStorage.getInstalledProviders());
+      await queryClient.invalidateQueries({queryKey: ['homeCatalog']});
+      await queryClient.invalidateQueries({queryKey: ['homeCategory']});
       await queryClient.invalidateQueries({queryKey: ['homePageData']});
     } finally {
       setUpdatingAll(false);
@@ -1062,6 +1068,8 @@ export const Extensions: React.FC = () => {
         provider={settingsProvider}
         onClose={() => setSettingsProvider(null)}
         onSettingsChanged={() => {
+          queryClient.invalidateQueries({queryKey: ['homeCatalog']});
+          queryClient.invalidateQueries({queryKey: ['homeCategory']});
           queryClient.invalidateQueries({queryKey: ['homePageData']});
         }}
       />

@@ -34,6 +34,7 @@ import {
   isStaticOrGitHubPagesHost,
 } from '../lib/storage';
 import {showAppDialog} from '../lib/zustand/appDialogStore';
+import {resetRemoteBackendDiagnosticState} from '../lib/sandbox/sandboxRuntime';
 
 export const Settings: React.FC = () => {
   const colors = useM3Colors();
@@ -52,6 +53,59 @@ export const Settings: React.FC = () => {
   const [remoteBackendUrl, setRemoteBackendUrlState] = useState(() =>
     settingsStorage.getRemoteBackendUrl(),
   );
+  const [testingBackend, setTestingBackend] = useState(false);
+
+  const handleTestBackend = async () => {
+    if (testingBackend) return;
+    setTestingBackend(true);
+    const trimmed = remoteBackendUrl.trim().replace(/\/+$/, '');
+    const baseTarget = trimmed || getEffectiveApiBaseUrl();
+    const healthUrl = baseTarget ? `${baseTarget}/api/health` : '/api/health';
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 6000);
+    try {
+      const started = performance.now();
+      const res = await fetch(healthUrl, {
+        method: 'GET',
+        signal: controller.signal,
+      });
+      const elapsed = Math.round(performance.now() - started);
+      if (res.ok) {
+        resetRemoteBackendDiagnosticState();
+        showAppDialog({
+          title: 'Backend Healthy',
+          message: `${baseTarget || 'Same-origin /api'} responded HTTP ${res.status} in ${elapsed}ms.`,
+          variant: 'success',
+        });
+      } else {
+        const renderRouting = res.headers.get('x-render-routing') || '';
+        const detail =
+          res.status === 503 && renderRouting.includes('suspend')
+            ? 'Remote backend service is suspended (HTTP 503).'
+            : `Backend returned HTTP ${res.status}.`;
+        showAppDialog({
+          title: 'Backend Unavailable',
+          message: detail,
+          variant: 'warning',
+        });
+      }
+    } catch (err) {
+      showAppDialog({
+        title: 'Backend Unreachable',
+        message:
+          err instanceof Error && err.name === 'AbortError'
+            ? 'Health check timed out after 6 seconds.'
+            : err instanceof Error
+              ? err.message
+              : 'Could not reach backend server.',
+        variant: 'error',
+      });
+    } finally {
+      window.clearTimeout(timer);
+      setTestingBackend(false);
+    }
+  };
 
   const handlePushToGithub = async () => {
     if (!githubToken.trim()) {
@@ -476,6 +530,7 @@ export const Settings: React.FC = () => {
                     const trimmed =
                       remoteBackendUrl.trim() || getDefaultRemoteBackendUrl();
                     settingsStorage.setRemoteBackendUrl(trimmed);
+                    resetRemoteBackendDiagnosticState();
                     const updated = settingsStorage.getRemoteBackendUrl();
                     setRemoteBackendUrlState(updated);
                     showAppDialog({
@@ -494,9 +549,21 @@ export const Settings: React.FC = () => {
                   Save
                 </button>
                 <button
+                  onClick={handleTestBackend}
+                  disabled={testingBackend}
+                  className="h-9 px-3.5 rounded-full text-xs font-semibold cursor-pointer shrink-0 disabled:opacity-50 inline-flex items-center gap-1.5"
+                  style={{
+                    backgroundColor: colors.secondaryContainer,
+                    color: colors.onSecondaryContainer,
+                  }}>
+                  {testingBackend && <Loader2 size={12} className="animate-spin" />}
+                  <span>{testingBackend ? 'Testing...' : 'Test'}</span>
+                </button>
+                <button
                   onClick={() => {
                     const defaultUrl = getDefaultRemoteBackendUrl();
                     settingsStorage.setRemoteBackendUrl(defaultUrl);
+                    resetRemoteBackendDiagnosticState();
                     setRemoteBackendUrlState(defaultUrl);
                     showAppDialog({
                       title: 'Reset to Default',

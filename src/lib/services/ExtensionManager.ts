@@ -8,6 +8,7 @@ import {sourceTokenStorage} from '../storage/sourceTokenStorage';
 import {settingsStorage} from '../storage/SettingsStorage';
 import {validateProviderModule} from './providerVersion';
 import {proxyFetch} from '../sandbox/sandboxRuntime';
+import {debugLogFailure, debugLogStart, debugLogSuccess} from '../debugLogger';
 
 export interface ManifestProvider {
   value: string;
@@ -50,6 +51,8 @@ export class ExtensionManager {
 
   private activeTestCount = 0;
   private testAbortController: AbortController | null = null;
+  private inflightLoads = new Map<string, Promise<boolean>>();
+  private initPromise: Promise<void> | null = null;
 
   static getInstance(): ExtensionManager {
     if (!ExtensionManager.instance) {
@@ -425,6 +428,12 @@ export class ExtensionManager {
       return true;
     }
 
+    const loadKey = `${(sourceAuthor || 'default').toLowerCase()}:${providerValue}`;
+    const existing = this.inflightLoads.get(loadKey);
+    if (existing) {
+      return existing;
+    }
+
     const installed = extensionStorage
       .getInstalledProviders()
       .find(
@@ -438,28 +447,57 @@ export class ExtensionManager {
       return false;
     }
 
-    try {
-      await this.downloadProviderModules(installed);
-      return this.isProviderReady(providerValue, sourceAuthor);
-    } catch (error) {
-      console.error(`Failed to load provider ${providerValue}:`, error);
-      return false;
-    }
+    const promise = (async () => {
+      const startedAt = debugLogStart('ensureProviderLoaded', providerValue, {
+        author: installed.source?.author,
+      });
+      const controller = new AbortController();
+      const timer = globalThis.setTimeout(() => controller.abort(), 14000);
+      try {
+        await this.downloadProviderModules(installed, controller.signal);
+        const ready = this.isProviderReady(providerValue, sourceAuthor);
+        debugLogSuccess('ensureProviderLoaded', providerValue, startedAt, {
+          ready,
+        });
+        return ready;
+      } catch (error) {
+        debugLogFailure('ensureProviderLoaded', providerValue, startedAt, error);
+        return false;
+      } finally {
+        globalThis.clearTimeout(timer);
+        this.inflightLoads.delete(loadKey);
+      }
+    })();
+
+    this.inflightLoads.set(loadKey, promise);
+    return promise;
   }
 
   async initialize(): Promise<void> {
-    const installed = extensionStorage.getInstalledProviders();
-    const loadPromises = installed.map(provider =>
-      this.ensureProviderLoaded(provider.value, provider.source?.author),
-    );
-    await Promise.allSettled(loadPromises);
+    if (this.initPromise) {
+      return this.initPromise;
+    }
+    this.initPromise = (async () => {
+      const startedAt = debugLogStart('extensionManager.initialize', 'all');
+      const installed = extensionStorage.getInstalledProviders();
+      const loadPromises = installed.map(provider =>
+        this.ensureProviderLoaded(provider.value, provider.source?.author),
+      );
+      await Promise.allSettled(loadPromises);
 
-    const sources = extensionStorage.getProviderSources();
-    sources.forEach(source => {
-      if (extensionStorage.shouldRefreshManifest(source.author)) {
-        this.fetchManifest(source, false).catch(() => {});
-      }
+      const sources = extensionStorage.getProviderSources();
+      sources.forEach(source => {
+        if (extensionStorage.shouldRefreshManifest(source.author)) {
+          this.fetchManifest(source, false).catch(() => {});
+        }
+      });
+      debugLogSuccess('extensionManager.initialize', 'all', startedAt, {
+        installed: installed.length,
+      });
+    })().finally(() => {
+      this.initPromise = null;
     });
+    return this.initPromise;
   }
 
   async checkForUpdates(sourceAuthor?: string): Promise<ProviderExtension[]> {

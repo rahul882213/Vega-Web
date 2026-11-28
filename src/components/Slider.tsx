@@ -1,4 +1,5 @@
 import React from 'react';
+import {AlertTriangle, RefreshCw} from 'lucide-react';
 import {Post} from '../lib/providers/types';
 import {useM3Colors} from '../theme/M3PaletteContext';
 import {useVegaNavigation} from '../NavigationContext';
@@ -13,6 +14,8 @@ interface SliderProps {
   filter: string;
   providerValue?: string;
   isSearch?: boolean;
+  error?: string | null;
+  onRetry?: () => void;
 }
 
 export const Slider: React.FC<SliderProps> = ({
@@ -22,6 +25,8 @@ export const Slider: React.FC<SliderProps> = ({
   filter,
   providerValue,
   isSearch = false,
+  error = null,
+  onRetry,
 }) => {
   const colors = useM3Colors();
   const {navigate} = useVegaNavigation();
@@ -65,7 +70,7 @@ export const Slider: React.FC<SliderProps> = ({
         )}
       </div>
 
-      {isLoading ? (
+      {isLoading && posts.length === 0 ? (
         <div className="flex items-center gap-3 overflow-x-hidden py-1">
           {Array.from({length: 7}).map((_, idx) => (
             <div key={idx} className="w-[112px] shrink-0 animate-pulse">
@@ -80,11 +85,66 @@ export const Slider: React.FC<SliderProps> = ({
             </div>
           ))}
         </div>
+      ) : error && posts.length === 0 ? (
+        <div
+          className="py-4 px-4 rounded-xl border flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3"
+          style={{
+            backgroundColor: colors.surfaceContainerLow,
+            borderColor: colors.outlineVariant,
+          }}>
+          <div className="flex items-start gap-2.5 min-w-0">
+            <AlertTriangle
+              size={16}
+              className="shrink-0 mt-0.5"
+              style={{color: colors.error}}
+            />
+            <div className="min-w-0">
+              <p
+                className="text-xs font-semibold"
+                style={{color: colors.onSurface}}>
+                Failed to load {title}
+              </p>
+              <p
+                className="text-[11px] line-clamp-2 mt-0.5"
+                style={{color: colors.onSurfaceVariant}}>
+                {error}
+              </p>
+            </div>
+          </div>
+          {onRetry && (
+            <button
+              onClick={onRetry}
+              className="px-3.5 py-1.5 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+              style={{
+                backgroundColor: colors.secondaryContainer,
+                color: colors.onSecondaryContainer,
+              }}>
+              <RefreshCw size={12} />
+              <span>Retry</span>
+            </button>
+          )}
+        </div>
       ) : posts.length === 0 ? (
-        <div className="py-6 text-center">
+        <div className="py-5 px-4 rounded-xl border flex items-center justify-between gap-3"
+          style={{
+            backgroundColor: colors.surfaceContainerLow,
+            borderColor: colors.outlineVariant,
+          }}>
           <p className="text-xs" style={{color: colors.onSurfaceVariant}}>
-            No content available
+            No content available for {title}
           </p>
+          {onRetry && (
+            <button
+              onClick={onRetry}
+              className="px-3 py-1 rounded-full text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+              style={{
+                backgroundColor: colors.surfaceContainerHigh,
+                color: colors.onSurface,
+              }}>
+              <RefreshCw size={12} />
+              <span>Reload</span>
+            </button>
+          )}
         </div>
       ) : (
         <div

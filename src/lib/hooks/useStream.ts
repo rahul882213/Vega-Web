@@ -4,6 +4,13 @@ import {EpisodeLink, Stream} from '../providers/types';
 import {providerManager} from '../services/ProviderManager';
 import {settingsStorage} from '../storage';
 import {showAppDialog} from '../zustand/appDialogStore';
+import {createLinkedTimeoutSignal} from '../sandbox/sandboxRuntime';
+import {
+  debugLogFailure,
+  debugLogStart,
+  debugLogSuccess,
+  sanitizeUrlForLog,
+} from '../debugLogger';
 
 interface UseStreamOptions {
   activeEpisode: EpisodeLink | null;
@@ -168,13 +175,43 @@ export const useStream = ({
         ];
       }
 
-      const rawData = await providerManager.getStream({
-        link: activeEpisode.link,
-        type: routeParams?.type,
+      const {signal: boundedSignal, cleanup} = createLinkedTimeoutSignal(
         signal,
-        providerValue: effectiveProvider,
-        sourceAuthor: effectiveAuthor,
-      });
+        30000,
+      );
+      const startedAt = debugLogStart(
+        'stream.getStream',
+        sanitizeUrlForLog(activeEpisode.link),
+        {provider: effectiveProvider, type: routeParams?.type},
+      );
+
+      let rawData: Stream[];
+      try {
+        rawData = await providerManager.getStream({
+          link: activeEpisode.link,
+          type: routeParams?.type,
+          signal: boundedSignal,
+          providerValue: effectiveProvider,
+          sourceAuthor: effectiveAuthor,
+        });
+        debugLogSuccess(
+          'stream.getStream',
+          sanitizeUrlForLog(activeEpisode.link),
+          startedAt,
+          {provider: effectiveProvider, count: rawData?.length ?? 0},
+        );
+      } catch (err) {
+        debugLogFailure(
+          'stream.getStream',
+          sanitizeUrlForLog(activeEpisode.link),
+          startedAt,
+          err,
+          {provider: effectiveProvider},
+        );
+        throw err;
+      } finally {
+        cleanup();
+      }
 
       // Preserve every valid server entry returned by the provider without dropping webpage/download links or duplicate server names
       const normalizedData = (rawData || [])

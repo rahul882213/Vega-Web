@@ -1,11 +1,22 @@
 import React, {useState, useEffect} from 'react';
-import {ArrowLeft, LayoutGrid, List} from 'lucide-react';
+import {
+  ArrowLeft,
+  LayoutGrid,
+  List,
+  AlertTriangle,
+  RefreshCw,
+} from 'lucide-react';
 import {useM3Colors} from '../theme/M3PaletteContext';
 import {useVegaNavigation, ScrollListRouteParams} from '../NavigationContext';
 import useContentStore from '../lib/zustand/contentStore';
 import {providerManager} from '../lib/services/ProviderManager';
 import {settingsStorage} from '../lib/storage';
 import {Post} from '../lib/providers/types';
+import {
+  debugLogFailure,
+  debugLogStart,
+  debugLogSuccess,
+} from '../lib/debugLogger';
 
 export const ScrollList: React.FC<{routeParams: ScrollListRouteParams}> = ({
   routeParams,
@@ -23,16 +34,34 @@ export const ScrollList: React.FC<{routeParams: ScrollListRouteParams}> = ({
   const [page, setPage] = useState(1);
   const [isLoading, setIsLoading] = useState(true);
   const [hasMore, setHasMore] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [retryTick, setRetryTick] = useState(0);
   const [viewType, setViewType] = useState<number>(() =>
     settingsStorage.getListViewType(),
   );
 
   useEffect(() => {
+    setPosts([]);
+    setPage(1);
+    setHasMore(true);
+    setError(null);
+  }, [routeParams.filter, routeParams.isSearch, targetProviderValue]);
+
+  useEffect(() => {
     let cancelled = false;
     const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 22000);
 
     async function fetchPage() {
       setIsLoading(true);
+      setError(null);
+      const scope = routeParams.isSearch
+        ? 'scrollList.search'
+        : 'scrollList.posts';
+      const startedAt = debugLogStart(scope, routeParams.filter, {
+        provider: targetProviderValue,
+        page,
+      });
       try {
         const data = routeParams.isSearch
           ? await providerManager.getSearchPosts({
@@ -52,16 +81,35 @@ export const ScrollList: React.FC<{routeParams: ScrollListRouteParams}> = ({
 
         if (cancelled) return;
 
-        if (!data || data.length === 0) {
+        const list = Array.isArray(data) ? data : [];
+        debugLogSuccess(scope, routeParams.filter, startedAt, {
+          provider: targetProviderValue,
+          page,
+          count: list.length,
+        });
+
+        if (list.length === 0) {
           setHasMore(false);
         } else {
-          setPosts(prev => (page === 1 ? data : [...prev, ...data]));
+          setPosts(prev => (page === 1 ? list : [...prev, ...list]));
         }
-      } catch {
+      } catch (err) {
         if (!cancelled) {
-          setHasMore(false);
+          debugLogFailure(scope, routeParams.filter, startedAt, err, {
+            provider: targetProviderValue,
+            page,
+          });
+          setError(
+            err instanceof Error
+              ? err.message
+              : 'Failed to load items from provider',
+          );
+          if (page === 1) {
+            setHasMore(false);
+          }
         }
       } finally {
+        window.clearTimeout(timeoutId);
         if (!cancelled) {
           setIsLoading(false);
         }
@@ -71,6 +119,7 @@ export const ScrollList: React.FC<{routeParams: ScrollListRouteParams}> = ({
     fetchPage();
     return () => {
       cancelled = true;
+      window.clearTimeout(timeoutId);
       controller.abort();
     };
   }, [
@@ -79,6 +128,7 @@ export const ScrollList: React.FC<{routeParams: ScrollListRouteParams}> = ({
     routeParams.isSearch,
     targetProviderValue,
     matchedInstalled?.source?.author,
+    retryTick,
   ]);
 
   const toggleViewType = () => {
@@ -242,7 +292,42 @@ export const ScrollList: React.FC<{routeParams: ScrollListRouteParams}> = ({
           </div>
         )}
 
-        {!isLoading && hasMore && posts.length > 0 && (
+        {!isLoading && error && (
+          <div
+            className="my-8 max-w-md mx-auto p-6 rounded-2xl border text-center"
+            style={{
+              backgroundColor: colors.surfaceContainerLow,
+              borderColor: colors.outlineVariant,
+            }}>
+            <AlertTriangle
+              size={28}
+              className="mx-auto mb-2"
+              style={{color: colors.error}}
+            />
+            <p
+              className="text-sm font-semibold mb-1"
+              style={{color: colors.onSurface}}>
+              Failed to load {routeParams.title || routeParams.filter}
+            </p>
+            <p
+              className="text-xs mb-4"
+              style={{color: colors.onSurfaceVariant}}>
+              {error}
+            </p>
+            <button
+              onClick={() => setRetryTick(t => t + 1)}
+              className="px-5 py-2 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              style={{
+                backgroundColor: colors.primary,
+                color: colors.onPrimary,
+              }}>
+              <RefreshCw size={13} />
+              <span>Retry</span>
+            </button>
+          </div>
+        )}
+
+        {!isLoading && !error && hasMore && posts.length > 0 && (
           <div className="py-6 flex justify-center">
             <button
               onClick={() => setPage(p => p + 1)}
@@ -256,11 +341,21 @@ export const ScrollList: React.FC<{routeParams: ScrollListRouteParams}> = ({
           </div>
         )}
 
-        {!isLoading && posts.length === 0 && (
-          <div className="py-16 text-center">
+        {!isLoading && !error && posts.length === 0 && (
+          <div className="py-16 text-center space-y-3">
             <p className="text-sm" style={{color: colors.onSurfaceVariant}}>
               No results found
             </p>
+            <button
+              onClick={() => setRetryTick(t => t + 1)}
+              className="px-4 py-2 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+              style={{
+                backgroundColor: colors.surfaceContainerHigh,
+                color: colors.onSurface,
+              }}>
+              <RefreshCw size={13} />
+              <span>Retry</span>
+            </button>
           </div>
         )}
       </div>

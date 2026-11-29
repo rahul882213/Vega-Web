@@ -2446,11 +2446,24 @@ async function startServer() {
         return;
       }
 
-      // 7. Also publish built dist/ to gh-pages branch and enable GitHub Pages
+      // 7. Build fresh dist/ bundle and publish to gh-pages branch + enable GitHub Pages
       let pagesUrl = `https://${authedLogin}.github.io/${sanitizedRepo}/`;
       let pagesEnabled = false;
+      let pagesError: string | undefined;
       try {
         const distDir = path.join(__dirname, 'dist');
+        try {
+          await execFileAsync('npm', ['run', 'build'], {
+            cwd: __dirname,
+            timeout: 120000,
+          });
+        } catch (buildErr: any) {
+          if (!fs.existsSync(distDir)) {
+            throw new Error(
+              `Static build failed before gh-pages deploy: ${buildErr?.message || 'unknown build error'}`,
+            );
+          }
+        }
         if (fs.existsSync(distDir)) {
           const distFiles: Array<{path: string; contentBase64: string}> = [];
           const walkDist = (dir: string, rel = '') => {
@@ -2592,7 +2605,8 @@ async function startServer() {
             }
           }
         }
-      } catch (gpErr) {
+      } catch (gpErr: any) {
+        pagesError = gpErr?.message || 'GitHub Pages deploy failed';
         console.warn('GitHub Pages auto-setup warning:', gpErr);
       }
 
@@ -2602,6 +2616,7 @@ async function startServer() {
         repoUrl: htmlUrl,
         pagesUrl,
         pagesEnabled,
+        pagesError,
         owner: authedLogin,
         repo: sanitizedRepo,
         filesPushed: treeItems.length,

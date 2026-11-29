@@ -140,7 +140,9 @@ export const Settings: React.FC = () => {
       setPushedRepoUrl(data.repoUrl);
       showAppDialog({
         title: 'Pushed to GitHub!',
-        message: `Successfully created and pushed Vega Web to ${data.repoUrl}`,
+        message: data.pagesEnabled
+          ? `Pushed ${data.filesPushed || ''} files to ${data.repoUrl} and updated GitHub Pages at ${data.pagesUrl}`
+          : `Pushed to ${data.repoUrl}${data.pagesError ? ` (GitHub Pages warning: ${data.pagesError})` : ''}`,
         variant: 'success',
       });
     } catch (err) {

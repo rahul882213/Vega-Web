@@ -18,6 +18,7 @@ import {
   extensionStorage,
   settingsStorage,
   isStaticOrGitHubPagesHost,
+  normalizeRemoteBackendUrl,
 } from '../storage';
 import {useWebViewModalStore} from '../zustand/webViewModalStore';
 import type {
@@ -583,7 +584,10 @@ export async function proxyFetch(
 
   // 2. Try backend proxy (/api/proxy and optional remote Node.js Express backend)
   const isStaticHost = isStaticOrGitHubPagesHost();
-  const remoteBackend = settingsStorage.getRemoteBackendUrl();
+  const remoteBackend = normalizeRemoteBackendUrl(
+    settingsStorage.getRemoteBackendUrl(),
+    !isStaticHost,
+  );
 
   const shouldSkipKnownDeadRemote =
     isStaticHost &&
@@ -708,14 +712,23 @@ export async function proxyFetch(
         (/suspend/i.test(errText) ||
           /render/i.test(res.headers.get('x-render-routing') || ''));
 
-      if (isRemote && remoteBackend && (res.status === 503 || res.status === 502 || res.status === 404)) {
+      if (
+        isRemote &&
+        remoteBackend &&
+        (res.status === 503 ||
+          res.status === 502 ||
+          res.status === 404 ||
+          res.status === 405)
+      ) {
         remoteBackendState = {
           status: isSuspended ? 'suspended' : 'unreachable',
           endpoint: remoteBackend,
           checkedAt: Date.now(),
           message: isSuspended
             ? `Remote backend (${remoteBackend}) is suspended (HTTP 503)`
-            : `Remote backend (${remoteBackend}) returned HTTP ${res.status}`,
+            : res.status === 405
+              ? `Remote backend (${remoteBackend}) rejected POST /api/proxy with HTTP 405`
+              : `Remote backend (${remoteBackend}) returned HTTP ${res.status}`,
         };
       }
 

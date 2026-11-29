@@ -3,6 +3,7 @@ import {
   extensionStorage,
   getEffectiveApiBaseUrl,
   isStaticOrGitHubPagesHost,
+  normalizeRemoteBackendUrl,
   settingsStorage,
 } from '../storage';
 import {debugLogFailure, debugLogStart, debugLogSuccess} from '../debugLogger';
@@ -56,7 +57,10 @@ export function isStaleUrl(raw?: string | null): boolean {
 
 function getProxyEndpoint(): string {
   if (isStaticOrGitHubPagesHost()) {
-    const remote = settingsStorage.getRemoteBackendUrl();
+    const remote = normalizeRemoteBackendUrl(
+      settingsStorage.getRemoteBackendUrl(),
+      false,
+    );
     return remote ? `${remote}/api/proxy` : '';
   }
   return '/api/proxy';
@@ -388,8 +392,11 @@ export const getBaseUrl = async (
       }
     }
 
-    // 2. Try backend /api/base-url endpoint (only if same-origin server or remote backend URL exists)
-    const apiPrefix = getEffectiveApiBaseUrl();
+    // 2. Try backend /api/base-url endpoint (only if same-origin server or valid remote backend URL exists)
+    const apiPrefix = normalizeRemoteBackendUrl(
+      getEffectiveApiBaseUrl(),
+      !isStaticOrGitHubPagesHost(),
+    );
     const canCallApiBaseUrl = !isStaticOrGitHubPagesHost() || Boolean(apiPrefix);
     if (canCallApiBaseUrl) {
       try {

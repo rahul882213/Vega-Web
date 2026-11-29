@@ -565,13 +565,14 @@ async function startServer() {
   const app = express();
   const PORT = SERVER_PORT;
   const rawAllowedOrigins = String(process.env.ALLOWED_ORIGINS || '*').trim();
+  const parsedOrigins = rawAllowedOrigins
+    .split(',')
+    .map(o => o.trim().replace(/\/+$/, ''))
+    .filter(o => o === '*' || /^https?:\/\/[^/\s]+$/i.test(o));
   const allowedOriginList =
-    rawAllowedOrigins === '*'
+    parsedOrigins.length === 0 || parsedOrigins.includes('*')
       ? ['*']
-      : rawAllowedOrigins
-          .split(',')
-          .map(o => o.trim().replace(/\/+$/, ''))
-          .filter(Boolean);
+      : parsedOrigins;
 
   app.set('trust proxy', 1);
   app.use(express.json({limit: '25mb'}));
@@ -589,11 +590,18 @@ async function startServer() {
         res.setHeader('Vary', 'Origin');
       }
     }
+    const requestedHeaders = String(
+      req.headers['access-control-request-headers'] || '',
+    ).trim();
     res.setHeader(
       'Access-Control-Allow-Methods',
-      'GET, POST, PUT, DELETE, HEAD, OPTIONS',
+      'GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS',
     );
-    res.setHeader('Access-Control-Allow-Headers', '*');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      requestedHeaders ||
+        'Content-Type, Authorization, X-Requested-With, Accept, Range, Cache-Control, Pragma',
+    );
     res.setHeader(
       'Access-Control-Expose-Headers',
       'Content-Length, Content-Range, Accept-Ranges, Content-Type, X-Video-Duration, X-Video-Codec',
@@ -620,16 +628,45 @@ async function startServer() {
 
   const handleApiProxy = async (req: express.Request, res: express.Response) => {
     try {
+      const isQueryMode =
+        req.method === 'GET' ||
+        req.method === 'HEAD' ||
+        (!req.body?.url && typeof req.query?.url === 'string');
+      let parsedQueryHeaders: Record<string, string> = {};
+      if (isQueryMode && typeof req.query?.headers === 'string' && req.query.headers.trim()) {
+        try {
+          parsedQueryHeaders = JSON.parse(req.query.headers);
+        } catch {
+          parsedQueryHeaders = {};
+        }
+      }
       const {
         url,
-        method = 'GET',
-        headers = {},
+        method = isQueryMode ? String(req.query?.method || req.method || 'GET') : 'GET',
+        headers = parsedQueryHeaders,
         bodyBase64,
         redirect = 'follow',
-      } = req.body || {};
+      } = isQueryMode
+        ? {
+            url: typeof req.query?.url === 'string' ? req.query.url : '',
+            method:
+              typeof req.query?.method === 'string'
+                ? req.query.method
+                : req.method === 'HEAD'
+                  ? 'HEAD'
+                  : 'GET',
+            headers: parsedQueryHeaders,
+            bodyBase64:
+              typeof req.query?.bodyBase64 === 'string'
+                ? req.query.bodyBase64
+                : undefined,
+            redirect:
+              req.query?.redirect === 'manual' ? 'manual' : 'follow',
+          }
+        : req.body || {};
 
-      if (!url || typeof url !== 'string') {
-        res.status(400).json({error: 'Missing or invalid url'});
+      if (!url || typeof url !== 'string' || !/^https?:\/\//i.test(url.trim())) {
+        res.status(400).json({error: 'Missing or invalid url (must start with http:// or https://)'});
         return;
       }
 
@@ -730,6 +767,12 @@ async function startServer() {
 
           try {
             const parsed = new URL(targetUrl);
+            if (parsed.protocol !== 'https:') {
+              resolved = true;
+              clearTimeout(timer);
+              reject(new Error('HTTP/2 proxy requires HTTPS target'));
+              return;
+            }
             const scopedOverrideIp =
               parsed.hostname.toLowerCase() === initialHostLower
                 ? overrideIp
@@ -1290,8 +1333,18 @@ async function startServer() {
     }
   };
 
+  app.get('/api/proxy', handleApiProxy);
   app.post('/api/proxy', handleApiProxy);
+  app.put('/api/proxy', handleApiProxy);
+  app.patch('/api/proxy', handleApiProxy);
+  app.delete('/api/proxy', handleApiProxy);
+  app.head('/api/proxy', handleApiProxy);
+  app.get('/api/edge-proxy', handleApiProxy);
   app.post('/api/edge-proxy', handleApiProxy);
+  app.put('/api/edge-proxy', handleApiProxy);
+  app.patch('/api/edge-proxy', handleApiProxy);
+  app.delete('/api/edge-proxy', handleApiProxy);
+  app.head('/api/edge-proxy', handleApiProxy);
 
   app.get('/api/base-url', async (req, res) => {
     try {
@@ -2178,6 +2231,7 @@ async function startServer() {
         description = 'Vega Web — Exact web browser version of the Vega streaming application',
         isPrivate = false,
         commitMessage,
+        remoteBackendUrl,
       } = req.body || {};
 
       const cleanToken = String(token || process.env.GITHUB_TOKEN || '').trim();
@@ -2452,17 +2506,45 @@ async function startServer() {
       let pagesError: string | undefined;
       try {
         const distDir = path.join(__dirname, 'dist');
+        const sanitizeRemoteUrlForBuild = (raw: unknown): string => {
+          const val = String(raw || '').trim().replace(/\/+$/, '');
+          if (!val || /\s/.test(val) || !/^https?:\/\//i.test(val)) return '';
+          try {
+            const u = new URL(val);
+            const h = u.hostname.toLowerCase();
+            if (
+              !h ||
+              h === 'localhost' ||
+              h === '127.0.0.1' ||
+              h === '0.0.0.0' ||
+              h === '::1'
+            ) {
+              return '';
+            }
+            if (!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(h) && (!h.includes('.') || h.length < 4)) {
+              return '';
+            }
+            return `${u.origin}${u.pathname.replace(/\/+$/, '')}`;
+          } catch {
+            return '';
+          }
+        };
+        const buildRemoteBackendUrl = sanitizeRemoteUrlForBuild(
+          remoteBackendUrl || process.env.VITE_REMOTE_BACKEND_URL,
+        );
         try {
           await execFileAsync('npm', ['run', 'build'], {
             cwd: __dirname,
             timeout: 120000,
+            env: {
+              ...process.env,
+              VITE_REMOTE_BACKEND_URL: buildRemoteBackendUrl,
+            },
           });
         } catch (buildErr: any) {
-          if (!fs.existsSync(distDir)) {
-            throw new Error(
-              `Static build failed before gh-pages deploy: ${buildErr?.message || 'unknown build error'}`,
-            );
-          }
+          throw new Error(
+            `Static build failed before gh-pages deploy: ${buildErr?.message || 'unknown build error'}`,
+          );
         }
         if (fs.existsSync(distDir)) {
           const distFiles: Array<{path: string; contentBase64: string}> = [];

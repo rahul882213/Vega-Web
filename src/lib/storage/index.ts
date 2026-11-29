@@ -23,6 +23,7 @@ export {
   isStaticOrGitHubPagesHost,
   getEffectiveApiBaseUrl,
   getDefaultRemoteBackendUrl,
+  normalizeRemoteBackendUrl,
 } from './SettingsStorage';
 export type {
   SettingsKeys,

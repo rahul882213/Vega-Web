@@ -32,6 +32,7 @@ import {
   getEffectiveApiBaseUrl,
   getDefaultRemoteBackendUrl,
   isStaticOrGitHubPagesHost,
+  normalizeRemoteBackendUrl,
 } from '../lib/storage';
 import {showAppDialog} from '../lib/zustand/appDialogStore';
 import {resetRemoteBackendDiagnosticState} from '../lib/sandbox/sandboxRuntime';
@@ -58,12 +59,38 @@ export const Settings: React.FC = () => {
   const handleTestBackend = async () => {
     if (testingBackend) return;
     setTestingBackend(true);
-    const trimmed = remoteBackendUrl.trim().replace(/\/+$/, '');
-    const baseTarget = trimmed || getEffectiveApiBaseUrl();
+    const rawTrimmed = remoteBackendUrl.trim();
+    const allowLocal = !isStaticOrGitHubPagesHost();
+    if (rawTrimmed && !normalizeRemoteBackendUrl(rawTrimmed, allowLocal)) {
+      setTestingBackend(false);
+      showAppDialog({
+        title: 'Invalid Backend URL',
+        message: allowLocal
+          ? 'Please enter a valid http:// or https:// backend URL (for example, https://your-vega-backend.onrender.com).'
+          : 'Please enter a valid public https:// backend URL (localhost cannot be used on GitHub Pages).',
+        variant: 'warning',
+      });
+      return;
+    }
+
+    const baseTarget =
+      normalizeRemoteBackendUrl(rawTrimmed, allowLocal) ||
+      getEffectiveApiBaseUrl();
+    if (isStaticOrGitHubPagesHost() && !baseTarget) {
+      setTestingBackend(false);
+      showAppDialog({
+        title: 'No Remote Backend Configured',
+        message:
+          'Deploy backend/ to Render or Railway and paste your https:// service URL here before testing.',
+        variant: 'warning',
+      });
+      return;
+    }
     const healthUrl = baseTarget ? `${baseTarget}/api/health` : '/api/health';
+    const proxyCheckUrl = baseTarget ? `${baseTarget}/api/proxy` : '/api/proxy';
 
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 6000);
+    const timer = window.setTimeout(() => controller.abort(), 7000);
     try {
       const started = performance.now();
       const res = await fetch(healthUrl, {
@@ -71,14 +98,7 @@ export const Settings: React.FC = () => {
         signal: controller.signal,
       });
       const elapsed = Math.round(performance.now() - started);
-      if (res.ok) {
-        resetRemoteBackendDiagnosticState();
-        showAppDialog({
-          title: 'Backend Healthy',
-          message: `${baseTarget || 'Same-origin /api'} responded HTTP ${res.status} in ${elapsed}ms.`,
-          variant: 'success',
-        });
-      } else {
+      if (!res.ok) {
         const renderRouting = res.headers.get('x-render-routing') || '';
         const detail =
           res.status === 503 && renderRouting.includes('suspend')
@@ -89,13 +109,43 @@ export const Settings: React.FC = () => {
           message: detail,
           variant: 'warning',
         });
+        return;
       }
+
+      const proxyCheckRes = await fetch(proxyCheckUrl, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({}),
+        signal: controller.signal,
+      });
+      const proxyContentType = (
+        proxyCheckRes.headers.get('content-type') || ''
+      ).toLowerCase();
+      if (
+        proxyCheckRes.status === 405 ||
+        proxyCheckRes.status === 404 ||
+        !proxyContentType.includes('application/json')
+      ) {
+        showAppDialog({
+          title: 'Proxy Endpoint Error',
+          message: `Health succeeded, but POST ${proxyCheckUrl} returned HTTP ${proxyCheckRes.status}. Verify the Node.js Express backend is running at this URL.`,
+          variant: 'error',
+        });
+        return;
+      }
+
+      resetRemoteBackendDiagnosticState();
+      showAppDialog({
+        title: 'Backend Healthy',
+        message: `${baseTarget || 'Same-origin /api'} passed /api/health (HTTP ${res.status}) and POST /api/proxy verification in ${elapsed}ms.`,
+        variant: 'success',
+      });
     } catch (err) {
       showAppDialog({
         title: 'Backend Unreachable',
         message:
           err instanceof Error && err.name === 'AbortError'
-            ? 'Health check timed out after 6 seconds.'
+            ? 'Health check timed out after 7 seconds.'
             : err instanceof Error
               ? err.message
               : 'Could not reach backend server.',
@@ -121,6 +171,10 @@ export const Settings: React.FC = () => {
     setGithubPushing(true);
     try {
       const apiPrefix = getEffectiveApiBaseUrl();
+      const validatedProdBackend = normalizeRemoteBackendUrl(
+        remoteBackendUrl.trim() || settingsStorage.getRemoteBackendUrl(),
+        false,
+      );
       const res = await fetch(`${apiPrefix}/api/github/push`, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
@@ -131,6 +185,7 @@ export const Settings: React.FC = () => {
           description:
             'Vega Web — Exact web browser version of the Vega streaming application',
           isPrivate: false,
+          remoteBackendUrl: validatedProdBackend,
         }),
       });
       const data = await res.json();
@@ -529,9 +584,25 @@ export const Settings: React.FC = () => {
               <div className="flex items-center gap-2">
                 <button
                   onClick={() => {
-                    const trimmed =
-                      remoteBackendUrl.trim() || getDefaultRemoteBackendUrl();
-                    settingsStorage.setRemoteBackendUrl(trimmed);
+                    const rawInput = remoteBackendUrl.trim();
+                    const allowLocal = !isStaticOrGitHubPagesHost();
+                    if (
+                      rawInput &&
+                      !normalizeRemoteBackendUrl(rawInput, allowLocal)
+                    ) {
+                      showAppDialog({
+                        title: 'Invalid Backend URL',
+                        message: allowLocal
+                          ? 'Please enter a full http:// or https:// URL (e.g. https://your-vega-backend.onrender.com).'
+                          : 'Please enter a full public https:// URL (localhost is not allowed on GitHub Pages).',
+                        variant: 'warning',
+                      });
+                      return;
+                    }
+                    const nextTarget =
+                      normalizeRemoteBackendUrl(rawInput, allowLocal) ||
+                      getDefaultRemoteBackendUrl();
+                    settingsStorage.setRemoteBackendUrl(nextTarget);
                     resetRemoteBackendDiagnosticState();
                     const updated = settingsStorage.getRemoteBackendUrl();
                     setRemoteBackendUrlState(updated);

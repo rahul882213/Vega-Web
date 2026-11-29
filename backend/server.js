@@ -19,12 +19,13 @@ const UPSTREAM_TIMEOUT_MS = Number(process.env.UPSTREAM_TIMEOUT_MS || 30000);
 const MODFLIX_TTL_MS = Number(process.env.MODFLIX_TTL_MS || 60 * 60 * 1000);
 
 const RAW_ALLOWED_ORIGINS = String(process.env.ALLOWED_ORIGINS || '*').trim();
+const PARSED_ALLOWED_ORIGINS = RAW_ALLOWED_ORIGINS.split(',')
+  .map(o => o.trim().replace(/\/+$/, ''))
+  .filter(o => o === '*' || /^https?:\/\/[^/\s]+$/i.test(o));
 const ALLOWED_ORIGIN_LIST =
-  RAW_ALLOWED_ORIGINS === '*'
+  PARSED_ALLOWED_ORIGINS.length === 0 || PARSED_ALLOWED_ORIGINS.includes('*')
     ? ['*']
-    : RAW_ALLOWED_ORIGINS.split(',')
-        .map(o => o.trim().replace(/\/+$/, ''))
-        .filter(Boolean);
+    : PARSED_ALLOWED_ORIGINS;
 
 const httpsAgent = new https.Agent({
   rejectUnauthorized: false,
@@ -867,11 +868,18 @@ function startBackend() {
       res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
       res.setHeader('Vary', 'Origin');
     }
+    const requestedHeaders = String(
+      req.headers['access-control-request-headers'] || '',
+    ).trim();
     res.setHeader(
       'Access-Control-Allow-Methods',
-      'GET, POST, PUT, DELETE, HEAD, OPTIONS',
+      'GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS',
     );
-    res.setHeader('Access-Control-Allow-Headers', '*');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      requestedHeaders ||
+        'Content-Type, Authorization, X-Requested-With, Accept, Range, Cache-Control, Pragma',
+    );
     res.setHeader(
       'Access-Control-Expose-Headers',
       'Content-Length, Content-Range, Accept-Ranges, Content-Type, X-Video-Duration, X-Video-Codec',
@@ -912,16 +920,51 @@ function startBackend() {
 
   const handleProxy = async (req, res) => {
     try {
+      const isQueryMode =
+        req.method === 'GET' ||
+        req.method === 'HEAD' ||
+        (!req.body?.url && typeof req.query?.url === 'string');
+      let parsedQueryHeaders = {};
+      if (
+        isQueryMode &&
+        typeof req.query?.headers === 'string' &&
+        req.query.headers.trim()
+      ) {
+        try {
+          parsedQueryHeaders = JSON.parse(req.query.headers);
+        } catch {
+          parsedQueryHeaders = {};
+        }
+      }
       const {
         url,
-        method = 'GET',
-        headers = {},
+        method = isQueryMode
+          ? String(req.query?.method || req.method || 'GET')
+          : 'GET',
+        headers = parsedQueryHeaders,
         bodyBase64,
         redirect = 'follow',
-      } = req.body || {};
+      } = isQueryMode
+        ? {
+            url: typeof req.query?.url === 'string' ? req.query.url : '',
+            method:
+              typeof req.query?.method === 'string'
+                ? req.query.method
+                : req.method === 'HEAD'
+                  ? 'HEAD'
+                  : 'GET',
+            headers: parsedQueryHeaders,
+            bodyBase64:
+              typeof req.query?.bodyBase64 === 'string'
+                ? req.query.bodyBase64
+                : undefined,
+            redirect:
+              req.query?.redirect === 'manual' ? 'manual' : 'follow',
+          }
+        : req.body || {};
 
-      if (!url || typeof url !== 'string') {
-        res.status(400).json({error: 'Missing or invalid url'});
+      if (!url || typeof url !== 'string' || !/^https?:\/\//i.test(url.trim())) {
+        res.status(400).json({error: 'Missing or invalid url (must start with http:// or https://)'});
         return;
       }
 
@@ -1063,6 +1106,12 @@ function startBackend() {
           (async () => {
             try {
               const parsed = new URL(targetUrl);
+              if (parsed.protocol !== 'https:') {
+                resolved = true;
+                clearTimeout(timer);
+                reject(new Error('HTTP/2 proxy requires HTTPS target'));
+                return;
+              }
               client = await createH2Session(
                 targetUrl,
                 overrideIp,
@@ -1660,8 +1709,18 @@ function startBackend() {
     }
   };
 
+  app.get('/api/proxy', handleProxy);
   app.post('/api/proxy', handleProxy);
+  app.put('/api/proxy', handleProxy);
+  app.patch('/api/proxy', handleProxy);
+  app.delete('/api/proxy', handleProxy);
+  app.head('/api/proxy', handleProxy);
+  app.get('/api/edge-proxy', handleProxy);
   app.post('/api/edge-proxy', handleProxy);
+  app.put('/api/edge-proxy', handleProxy);
+  app.patch('/api/edge-proxy', handleProxy);
+  app.delete('/api/edge-proxy', handleProxy);
+  app.head('/api/edge-proxy', handleProxy);
 
   app.get('/api/base-url', async (req, res) => {
     try {

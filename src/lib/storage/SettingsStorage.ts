@@ -92,7 +92,88 @@ const isAllowedPlaybackSpeed = (value: unknown): value is number =>
   value >= PLAYBACK_SPEED_MIN &&
   value <= PLAYBACK_SPEED_MAX;
 
+const IPV4_HOST_RE = /^(?:\d{1,3}\.){3}\d{1,3}$/;
+
+export function isLocalBackendHostname(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '0.0.0.0' ||
+    host === '::1'
+  );
+}
+
+export function isStaticOrGitHubPagesHost(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = window.location.hostname.toLowerCase();
+  return (
+    host === 'github.io' ||
+    host.endsWith('.github.io') ||
+    host.endsWith('.gitlab.io') ||
+    host.endsWith('.bitbucket.io') ||
+    host.endsWith('.surge.sh')
+  );
+}
+
+export function normalizeRemoteBackendUrl(
+  raw: unknown,
+  allowLocalhost = true,
+): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed || /\s/.test(trimmed)) return '';
+  if (!/^https?:\/\//i.test(trimmed)) return '';
+
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return '';
+    }
+    if (parsed.username || parsed.password) {
+      return '';
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (!host) return '';
+
+    const isLocal = isLocalBackendHostname(host);
+    if (isLocal && !allowLocalhost) {
+      return '';
+    }
+
+    const isIpOrDomain =
+      isLocal || IPV4_HOST_RE.test(host) || (host.includes('.') && host.length >= 4);
+    if (!isIpOrDomain) {
+      return '';
+    }
+
+    const cleanPath = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.origin}${cleanPath}`;
+  } catch {
+    return '';
+  }
+}
+
 export class SettingsStorage {
+  constructor() {
+    this.sanitizeStoredRemoteBackend();
+  }
+
+  private sanitizeStoredRemoteBackend(): void {
+    const custom = mainStorage.getString(SettingsKeys.CUSTOM_REMOTE_BACKEND);
+    if (custom && custom.trim()) {
+      const normalized = normalizeRemoteBackendUrl(
+        custom,
+        !isStaticOrGitHubPagesHost(),
+      );
+      if (!normalized) {
+        mainStorage.delete(SettingsKeys.CUSTOM_REMOTE_BACKEND);
+      } else if (normalized !== custom) {
+        mainStorage.setString(SettingsKeys.CUSTOM_REMOTE_BACKEND, normalized);
+      }
+    }
+  }
+
   getVerificationWindowPolicy(): VerificationWindowPolicy {
     const value = mainStorage.getString(SettingsKeys.VERIFICATION_WINDOWS);
     return value === 'allow' || value === 'block' ? value : 'ask';
@@ -467,15 +548,30 @@ export class SettingsStorage {
   getRemoteBackendUrl(): string {
     const custom = mainStorage.getString(SettingsKeys.CUSTOM_REMOTE_BACKEND);
     if (custom && custom.trim()) {
-      return custom.trim().replace(/\/+$/, '');
+      const normalized = normalizeRemoteBackendUrl(
+        custom,
+        !isStaticOrGitHubPagesHost(),
+      );
+      if (normalized) {
+        return normalized;
+      }
+      mainStorage.delete(SettingsKeys.CUSTOM_REMOTE_BACKEND);
     }
     return getDefaultRemoteBackendUrl();
   }
 
   setRemoteBackendUrl(url: string): void {
-    const trimmed = url.trim().replace(/\/+$/, '');
-    if (trimmed) {
-      mainStorage.setString(SettingsKeys.CUSTOM_REMOTE_BACKEND, trimmed);
+    const raw = String(url || '').trim();
+    if (!raw) {
+      mainStorage.delete(SettingsKeys.CUSTOM_REMOTE_BACKEND);
+      return;
+    }
+    const normalized = normalizeRemoteBackendUrl(
+      raw,
+      !isStaticOrGitHubPagesHost(),
+    );
+    if (normalized) {
+      mainStorage.setString(SettingsKeys.CUSTOM_REMOTE_BACKEND, normalized);
     } else {
       mainStorage.delete(SettingsKeys.CUSTOM_REMOTE_BACKEND);
     }
@@ -490,28 +586,24 @@ export function getDefaultRemoteBackendUrl(): string {
     (import.meta as any).env?.VITE_REMOTE_BACKEND_URL
       ? String((import.meta as any).env.VITE_REMOTE_BACKEND_URL).trim()
       : '';
-  return envUrl.replace(/\/+$/, '');
-}
-
-export function isStaticOrGitHubPagesHost(): boolean {
-  if (typeof window === 'undefined') return false;
-  const host = window.location.hostname.toLowerCase();
-  return (
-    host === 'github.io' ||
-    host.endsWith('.github.io') ||
-    host.endsWith('.gitlab.io') ||
-    host.endsWith('.bitbucket.io') ||
-    host.endsWith('.surge.sh')
-  );
+  return normalizeRemoteBackendUrl(envUrl, !isStaticOrGitHubPagesHost());
 }
 
 export function getEffectiveApiBaseUrl(): string {
   const custom = mainStorage.getString(SettingsKeys.CUSTOM_REMOTE_BACKEND);
   if (custom && custom.trim()) {
-    return custom.trim().replace(/\/+$/, '');
+    const normalized = normalizeRemoteBackendUrl(
+      custom,
+      !isStaticOrGitHubPagesHost(),
+    );
+    if (normalized) {
+      return normalized;
+    }
+    mainStorage.delete(SettingsKeys.CUSTOM_REMOTE_BACKEND);
   }
   if (isStaticOrGitHubPagesHost()) {
     return getDefaultRemoteBackendUrl();
   }
   return '';
 }
+

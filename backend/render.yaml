@@ -13,7 +13,7 @@ services:
       - key: PORT
         value: "3000"
       - key: ALLOWED_ORIGINS
-        value: https://rahul882213.github.io
+        value: "*"
       - key: UPSTREAM_TIMEOUT_MS
         value: "30000"
       - key: MODFLIX_TTL_MS

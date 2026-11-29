@@ -39,16 +39,16 @@ npm start
 3. Choose **Runtime: Docker**:
    - Either set **Dockerfile Path** to `backend/Dockerfile` (default repository root `.` context), **OR** set **Root Directory** to `backend` with **Dockerfile Path** `Dockerfile`.
    - Set **Health Check Path** to `/api/health`.
-4. Add environment variables:
+4. Add environment variables (preconfigured in `backend/render.yaml`):
    - `NODE_ENV=production`
-   - `ALLOWED_ORIGINS=https://rahul882213.github.io`
+   - `ALLOWED_ORIGINS=*`
 5. Deploy and copy your live service URL (e.g. `https://vega-web-backend.onrender.com`).
 
-### Option 2: Railway / Koyeb / Fly.io
-1. Deploy from the `backend/` root directory using `backend/Dockerfile` (or `npm start` for proxy-only mode without FFmpeg transcoding).
-2. Set `ALLOWED_ORIGINS=https://rahul882213.github.io` (and `PORT` if required by the platform).
-3. Verify `GET https://<your-backend-url>/api/health` returns `{"ok":true,...}`.
+### Option 2: Railway (`backend/railway.json` included)
+1. Create a new Railway service from `rahul882213/Vega-Web` and set **Root Directory** to `backend` (`backend/railway.json` configures Docker + `/api/health`).
+2. Set `ALLOWED_ORIGINS=*` (and `NODE_ENV=production`).
+3. Verify `GET https://<your-backend-url>/api/health` returns `{"ok":true,...}` and `POST /api/proxy` returns JSON.
 
 ### Connect to GitHub Pages Frontend
-- Option A (Build default): Set `VITE_REMOTE_BACKEND_URL=https://<your-backend-url>` before running `npm run build` and publishing `dist/` to `gh-pages`.
-- Option B (Runtime Settings): Open your GitHub Pages site -> **Settings -> API & Stream Backend -> Remote Proxy Server**, paste `https://<your-backend-url>`, and click **Save**.
+- Option A (Build default): Set `VITE_REMOTE_BACKEND_URL=https://<your-backend-url>` before running `npm run build` and publishing `dist/` to `gh-pages` (or save your backend URL in Settings before clicking **Create & Push Repo**).
+- Option B (Runtime Settings): Open your GitHub Pages site -> **Settings -> API & Stream Backend -> Remote Proxy Server**, paste `https://<your-backend-url>`, click **Save**, then click **Test**.

@@ -168,7 +168,22 @@ export class SettingsStorage {
       );
       if (!normalized) {
         mainStorage.delete(SettingsKeys.CUSTOM_REMOTE_BACKEND);
-      } else if (normalized !== custom) {
+        return;
+      }
+      try {
+        const host = new URL(normalized).hostname.toLowerCase();
+        if (
+          host.endsWith('.onrender.com') &&
+          (!isStaticOrGitHubPagesHost() || Boolean(getDefaultRemoteBackendUrl()))
+        ) {
+          mainStorage.delete(SettingsKeys.CUSTOM_REMOTE_BACKEND);
+          return;
+        }
+      } catch {
+        mainStorage.delete(SettingsKeys.CUSTOM_REMOTE_BACKEND);
+        return;
+      }
+      if (normalized !== custom) {
         mainStorage.setString(SettingsKeys.CUSTOM_REMOTE_BACKEND, normalized);
       }
     }

@@ -66,7 +66,7 @@ export const Settings: React.FC = () => {
       showAppDialog({
         title: 'Invalid Backend URL',
         message: allowLocal
-          ? 'Please enter a valid http:// or https:// backend URL (for example, https://your-vega-backend.onrender.com).'
+          ? 'Please enter a valid http:// or https:// backend URL (for example, https://your-vega-backend.northflank.app).'
           : 'Please enter a valid public https:// backend URL (localhost cannot be used on GitHub Pages).',
         variant: 'warning',
       });
@@ -81,7 +81,7 @@ export const Settings: React.FC = () => {
       showAppDialog({
         title: 'No Remote Backend Configured',
         message:
-          'Deploy backend/ to Render or Railway and paste your https:// service URL here before testing.',
+          'Deploy Vega-Web to Northflank (or Railway) and paste your https:// service URL here before testing.',
         variant: 'warning',
       });
       return;
@@ -573,7 +573,7 @@ export const Settings: React.FC = () => {
                 type="text"
                 value={remoteBackendUrl}
                 onChange={e => setRemoteBackendUrlState(e.target.value)}
-                placeholder="https://your-vega-backend.onrender.com"
+                placeholder="https://your-vega-backend.northflank.app"
                 className="flex-1 h-9 px-3 rounded-xl border text-xs outline-none"
                 style={{
                   backgroundColor: colors.surfaceContainerHigh,
@@ -593,7 +593,7 @@ export const Settings: React.FC = () => {
                       showAppDialog({
                         title: 'Invalid Backend URL',
                         message: allowLocal
-                          ? 'Please enter a full http:// or https:// URL (e.g. https://your-vega-backend.onrender.com).'
+                          ? 'Please enter a full http:// or https:// URL (e.g. https://your-vega-backend.northflank.app).'
                           : 'Please enter a full public https:// URL (localhost is not allowed on GitHub Pages).',
                         variant: 'warning',
                       });

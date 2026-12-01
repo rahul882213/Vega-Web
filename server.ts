@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import crypto from 'crypto';
 import fs from 'fs';
 import {spawn, execFile, execFileSync} from 'child_process';
@@ -11,7 +12,9 @@ import http2 from 'http2';
 import dns from 'dns';
 import {SocksProxyAgent} from 'socks-proxy-agent';
 
-const SERVER_PORT = Number(process.env.PORT || 3000);
+const parsedEnvPort = Number(process.env.PORT);
+const SERVER_PORT =
+  Number.isFinite(parsedEnvPort) && parsedEnvPort > 0 ? parsedEnvPort : 3000;
 const execFileAsync = promisify(execFile);
 
 function checkBinaryAvailable(bin: string, flag = '-version'): boolean {
@@ -479,6 +482,10 @@ async function probeRemoteStream(
   targetUrl: string,
   customHeaders: Record<string, string>,
 ): Promise<ProbedStreamInfo> {
+  if (!FFPROBE_AVAILABLE) {
+    throw new Error('ffprobe is not installed on this server');
+  }
+
   const cacheKey = `${targetUrl}::${JSON.stringify(customHeaders)}`;
   const cached = probeCache.get(cacheKey);
   if (cached && Date.now() - cached.at < 10 * 60 * 1000) {
@@ -614,7 +621,7 @@ async function startServer() {
     next();
   });
 
-  app.get('/api/health', (_req, res) => {
+  app.get(['/api/health', '/health'], (_req, res) => {
     res.json({
       ok: true,
       status: 'healthy',
@@ -1431,6 +1438,11 @@ async function startServer() {
       return;
     }
 
+    if (!FFMPEG_AVAILABLE) {
+      res.status(503).send('ffmpeg is not installed on this server');
+      return;
+    }
+
     const customHeaders = parseEncodedHeaders(encodedHeaders);
     const useLoopback = isKnownH2OrCdnHost(targetUrl);
     const inputUrl = useLoopback
@@ -1460,6 +1472,14 @@ async function startServer() {
 
     const ff = spawn('ffmpeg', args, {stdio: ['ignore', 'pipe', 'ignore']});
     ff.stdout.pipe(res);
+
+    ff.on('error', () => {
+      if (!res.headersSent) {
+        res.status(502).end();
+      } else {
+        res.end();
+      }
+    });
 
     req.on('close', () => {
       ff.kill('SIGKILL');
@@ -1530,6 +1550,11 @@ async function startServer() {
 
     if (!targetUrl) {
       res.status(400).send('Missing url parameter');
+      return;
+    }
+
+    if (!FFMPEG_AVAILABLE) {
+      res.status(503).send('ffmpeg is not installed on this server');
       return;
     }
 
@@ -2361,7 +2386,7 @@ async function startServer() {
 
       const rawFiles: Array<{
         path: string;
-        content: string;
+        contentBase64: string;
       }> = [];
 
       function walkDir(currentDir: string, relBase = '') {
@@ -2374,7 +2399,6 @@ async function startServer() {
           if (
             relPath === '.env' ||
             relPath === 'bun.lock' ||
-            relPath === 'package-lock.json' ||
             relPath.startsWith('public/assets/aistudio') ||
             relPath.endsWith('.zip') ||
             relPath.endsWith('.jpg') ||
@@ -2386,10 +2410,10 @@ async function startServer() {
           if (entry.isDirectory()) {
             walkDir(fullPath, relPath);
           } else if (entry.isFile()) {
-            const content = fs.readFileSync(fullPath, 'utf8');
+            const contentBase64 = fs.readFileSync(fullPath).toString('base64');
             rawFiles.push({
               path: relPath,
-              content,
+              contentBase64,
             });
           }
         }
@@ -2409,7 +2433,7 @@ async function startServer() {
         const blobRes = await axios.post(
           `https://api.github.com/repos/${authedLogin}/${sanitizedRepo}/git/blobs`,
           {
-            content: Buffer.from(file.content, 'utf8').toString('base64'),
+            content: file.contentBase64,
             encoding: 'base64',
           },
           {
@@ -2711,6 +2735,12 @@ async function startServer() {
     }
   });
 
+  app.all('/api/*', (req, res) => {
+    res.status(404).json({
+      error: `API route not found: ${req.method} ${req.originalUrl}`,
+    });
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const {createServer: createViteServer} = await import('vite');
     const vite = await createViteServer({
@@ -2720,14 +2750,25 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(__dirname, 'dist');
-    app.use(express.static(distPath));
+    const indexHtmlPath = path.join(distPath, 'index.html');
+    if (fs.existsSync(distPath)) {
+      app.use(express.static(distPath));
+    }
     app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+      if (fs.existsSync(indexHtmlPath)) {
+        res.sendFile(indexHtmlPath);
+        return;
+      }
+      res.status(503).json({
+        error: 'Frontend build (dist/index.html) not found. Run npm run build.',
+      });
     });
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Vega Web server running on http://0.0.0.0:${PORT}`);
+    console.log(
+      `Vega Web server running on http://0.0.0.0:${PORT} (env=${process.env.NODE_ENV || 'development'}, ffmpeg=${FFMPEG_AVAILABLE}, ffprobe=${FFPROBE_AVAILABLE})`,
+    );
   });
 }
 

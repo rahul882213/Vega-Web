@@ -608,7 +608,9 @@ export async function proxyFetch(
   const edgeEndpoint =
     remoteBackend && !shouldSkipKnownDeadRemote
       ? `${remoteBackend}/api/edge-proxy`
-      : '';
+      : !isStaticHost
+        ? '/api/edge-proxy'
+        : '';
 
   let blockedResult: {
     status: number;
@@ -698,7 +700,7 @@ export async function proxyFetch(
         }
       }
 
-      // Detect suspended/unavailable remote backend (e.g. Render HTTP 503 suspended)
+      // Detect unavailable remote backend (HTTP 503)
       let errText = '';
       try {
         if (!contentType.includes('application/json')) {
@@ -707,10 +709,7 @@ export async function proxyFetch(
       } catch {
         // Ignore read error
       }
-      const isSuspended =
-        res.status === 503 &&
-        (/suspend/i.test(errText) ||
-          /render/i.test(res.headers.get('x-render-routing') || ''));
+      const isSuspended = res.status === 503 && /suspend/i.test(errText);
 
       if (
         isRemote &&

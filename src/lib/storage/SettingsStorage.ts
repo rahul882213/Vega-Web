@@ -173,8 +173,17 @@ export class SettingsStorage {
       try {
         const host = new URL(normalized).hostname.toLowerCase();
         if (
-          host.endsWith('.onrender.com') &&
-          (!isStaticOrGitHubPagesHost() || Boolean(getDefaultRemoteBackendUrl()))
+          host.endsWith('.onrender.com') ||
+          host.endsWith('.northflank.app') ||
+          host.endsWith('.northflank.run') ||
+          host.endsWith('.up.railway.app')
+        ) {
+          mainStorage.delete(SettingsKeys.CUSTOM_REMOTE_BACKEND);
+          return;
+        }
+        if (
+          typeof window !== 'undefined' &&
+          normalized.toLowerCase() === window.location.origin.toLowerCase()
         ) {
           mainStorage.delete(SettingsKeys.CUSTOM_REMOTE_BACKEND);
           return;
@@ -612,6 +621,12 @@ export function getEffectiveApiBaseUrl(): string {
       !isStaticOrGitHubPagesHost(),
     );
     if (normalized) {
+      if (
+        typeof window !== 'undefined' &&
+        normalized.toLowerCase() === window.location.origin.toLowerCase()
+      ) {
+        return '';
+      }
       return normalized;
     }
     mainStorage.delete(SettingsKeys.CUSTOM_REMOTE_BACKEND);

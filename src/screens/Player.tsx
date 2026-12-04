@@ -43,6 +43,7 @@ import {useStream, isLikelyWebpageUrl} from '../lib/hooks/useStream';
 import {
   settingsStorage,
   cacheStorage,
+  isStaticOrGitHubPagesHost,
   PLAYBACK_SPEEDS,
   PLAYER_RESIZE_MODES,
   PlayerResizeMode,
@@ -244,15 +245,12 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
 
   const remoteBackendBase = settingsStorage.getRemoteBackendUrl();
   const isRemoteTranscodeHost =
-    typeof window !== 'undefined' &&
-    (window.location.hostname.endsWith('github.io') ||
-      (!window.location.hostname.includes('localhost') &&
-        !window.location.hostname.includes('127.0.0.1') &&
-        !window.location.hostname.endsWith('.run.app')));
+    typeof window !== 'undefined' && isStaticOrGitHubPagesHost();
   const [decoderMode, setDecoderMode] = useState<DecoderMode>('direct');
   const [transcodeAvailable, setTranscodeAvailable] = useState<boolean | null>(
     null,
   );
+  const [probeAvailable, setProbeAvailable] = useState<boolean | null>(null);
   const [isProbePending, setIsProbePending] = useState<boolean>(false);
   const [apiBaseUrl, setApiBaseUrl] = useState<string>(() =>
     isRemoteTranscodeHost ? remoteBackendBase : '',
@@ -418,6 +416,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
           if (r.ok) {
             const info = await r.json();
             if (cancelled) return;
+            setProbeAvailable(info?.ffprobeAvailable !== false);
             if (info?.ffmpegAvailable !== false) {
               setApiBaseUrl(base);
               setTranscodeAvailable(true);
@@ -429,6 +428,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
         }
       }
       if (!cancelled) {
+        setProbeAvailable(prev => (prev === null ? false : prev));
         setTranscodeAvailable(prev => (prev === null ? false : prev));
       }
     })();
@@ -481,7 +481,13 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     setTranscodeRequestStart(initialMode !== 'direct' ? initialResumeFloor : 0);
     setTranscodeOffset(initialMode !== 'direct' ? initialResumeFloor : 0);
 
-    if (!rawLink || rawLink.startsWith('blob:') || isHlsStream || isDashStream) {
+    if (
+      !rawLink ||
+      rawLink.startsWith('blob:') ||
+      isHlsStream ||
+      isDashStream ||
+      probeAvailable === false
+    ) {
       setIsProbePending(false);
       return;
     }
@@ -634,6 +640,8 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     isLocalBlob,
     isRemoteTranscodeHost,
     remoteBackendBase,
+    probeAvailable,
+    transcodeAvailable,
   ]);
 
   // Refine transcodeOffset & subtitle start offset to the actual keyframe FFmpeg starts on when seeking in HW (-c:v copy) mode
@@ -3003,10 +3011,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
 
                     <a
                       href={`${
-                        typeof window !== 'undefined' &&
-                        window.location.hostname.endsWith('github.io')
-                          ? remoteBackendBase
-                          : ''
+                        isRemoteTranscodeHost ? remoteBackendBase : ''
                       }/api/stream-proxy?url=${encodeURIComponent(
                         selectedStream.link,
                       )}${

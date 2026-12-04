@@ -24,3 +24,15 @@ npm run dev
 ```
 
 Open `http://localhost:3000` in your browser.
+
+## Netlify Deployment
+
+Vega Web is configured for [Netlify](https://vegawebs.netlify.app/) via `netlify.toml` and `netlify/functions/api.ts`:
+
+- **Build command**: `npm run build`
+- **Publish directory**: `dist`
+- **Functions directory**: `netlify/functions` (bundled with `esbuild`)
+- **Redirects**: `/api/*` and `/health` route to `/.netlify/functions/api/:splat`, with SPA fallback `/* -> /index.html`
+
+> **Note**: Provider proxying, `/api/base-url`, `/api/crypto/digest`, `/api/health`, HLS (`.m3u8`), DASH (`.mpd`), and byte-range stream proxying run natively on Netlify Functions. Live FFmpeg transcoding (`/api/transcode-stream`) and FFprobe probing (`/api/probe-stream`) require a Node container with FFmpeg installed and automatically fall back to direct/HLS/DASH browser playback on Netlify.
+

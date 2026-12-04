@@ -66,8 +66,8 @@ export const Settings: React.FC = () => {
       showAppDialog({
         title: 'Invalid Backend URL',
         message: allowLocal
-          ? 'Please enter a valid http:// or https:// backend URL (for example, https://your-vega-backend.northflank.app).'
-          : 'Please enter a valid public https:// backend URL (localhost cannot be used on GitHub Pages).',
+          ? 'Please enter a valid http:// or https:// backend URL (for example, https://vegawebs.netlify.app).'
+          : 'Please enter a valid public https:// backend URL (localhost cannot be used on static hosts).',
         variant: 'warning',
       });
       return;
@@ -81,7 +81,7 @@ export const Settings: React.FC = () => {
       showAppDialog({
         title: 'No Remote Backend Configured',
         message:
-          'Deploy Vega-Web to Northflank (or Railway) and paste your https:// service URL here before testing.',
+          'Deploy Vega-Web to Netlify (https://vegawebs.netlify.app) and paste your https:// site URL here before testing.',
         variant: 'warning',
       });
       return;
@@ -99,10 +99,9 @@ export const Settings: React.FC = () => {
       });
       const elapsed = Math.round(performance.now() - started);
       if (!res.ok) {
-        const renderRouting = res.headers.get('x-render-routing') || '';
         const detail =
-          res.status === 503 && renderRouting.includes('suspend')
-            ? 'Remote backend service is suspended (HTTP 503).'
+          res.status === 503
+            ? 'Remote backend service is temporarily unavailable (HTTP 503).'
             : `Backend returned HTTP ${res.status}.`;
         showAppDialog({
           title: 'Backend Unavailable',
@@ -128,7 +127,7 @@ export const Settings: React.FC = () => {
       ) {
         showAppDialog({
           title: 'Proxy Endpoint Error',
-          message: `Health succeeded, but POST ${proxyCheckUrl} returned HTTP ${proxyCheckRes.status}. Verify the Node.js Express backend is running at this URL.`,
+          message: `Health succeeded, but POST ${proxyCheckUrl} returned HTTP ${proxyCheckRes.status}. Verify the Netlify Functions backend is deployed at this URL.`,
           variant: 'error',
         });
         return;
@@ -562,7 +561,7 @@ export const Settings: React.FC = () => {
                   <p
                     className="text-xs"
                     style={{color: colors.onSurfaceVariant}}>
-                    Used on GitHub Pages and static hosts to bypass browser CORS and stream video chunks
+                    Optional override for external static hosts (Netlify uses same-origin /api automatically)
                   </p>
                 </div>
               </div>
@@ -573,7 +572,7 @@ export const Settings: React.FC = () => {
                 type="text"
                 value={remoteBackendUrl}
                 onChange={e => setRemoteBackendUrlState(e.target.value)}
-                placeholder="https://your-vega-backend.northflank.app"
+                placeholder="https://vegawebs.netlify.app"
                 className="flex-1 h-9 px-3 rounded-xl border text-xs outline-none"
                 style={{
                   backgroundColor: colors.surfaceContainerHigh,
@@ -593,8 +592,8 @@ export const Settings: React.FC = () => {
                       showAppDialog({
                         title: 'Invalid Backend URL',
                         message: allowLocal
-                          ? 'Please enter a full http:// or https:// URL (e.g. https://your-vega-backend.northflank.app).'
-                          : 'Please enter a full public https:// URL (localhost is not allowed on GitHub Pages).',
+                          ? 'Please enter a full http:// or https:// URL (e.g. https://vegawebs.netlify.app).'
+                          : 'Please enter a full public https:// URL (localhost is not allowed on static hosts).',
                         variant: 'warning',
                       });
                       return;

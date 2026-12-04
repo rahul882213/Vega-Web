@@ -3,6 +3,7 @@ import dns from 'dns';
 import http from 'http';
 import http2 from 'http2';
 import https from 'https';
+import {PassThrough} from 'stream';
 import zlib from 'zlib';
 
 export const DEFAULT_USER_AGENT =
@@ -694,6 +695,206 @@ export function rewriteM3u8Playlist(
     .join('\n');
 }
 
+function unescapeXmlEntities(value: string): string {
+  return value
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'");
+}
+
+function escapeXmlText(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+export function rewriteMpdManifest(mpdText: string, finalUrl: string): string {
+  const baseDirUrl = (() => {
+    try {
+      return new URL('.', finalUrl).toString();
+    } catch {
+      return finalUrl;
+    }
+  })();
+
+  let updated = mpdText.replace(
+    /(<BaseURL\b[^>]*>)([\s\S]*?)(<\/BaseURL>)/gi,
+    (_m, openTag: string, inner: string, closeTag: string) => {
+      const raw = unescapeXmlEntities(inner.trim());
+      if (!raw) return `${openTag}${inner}${closeTag}`;
+      try {
+        const resolved = new URL(raw, finalUrl).toString();
+        return `${openTag}${escapeXmlText(resolved)}${closeTag}`;
+      } catch {
+        return `${openTag}${inner}${closeTag}`;
+      }
+    },
+  );
+
+  // If the MPD lacks a top-level <BaseURL> before the first <Period>, inject finalUrl's directory
+  // so dash.js resolves relative <BaseURL> / <SegmentTemplate> against the upstream CDN instead of /api/.
+  const firstPeriodIdx = updated.search(/<Period\b/i);
+  const headerSlice =
+    firstPeriodIdx >= 0 ? updated.slice(0, firstPeriodIdx) : updated;
+  if (!/<BaseURL\b/i.test(headerSlice)) {
+    const baseUrlTag = `<BaseURL>${escapeXmlText(baseDirUrl)}</BaseURL>`;
+    if (firstPeriodIdx >= 0) {
+      updated = `${updated.slice(0, firstPeriodIdx)}${baseUrlTag}\n  ${updated.slice(firstPeriodIdx)}`;
+    } else {
+      updated = updated.replace(/(<MPD\b[^>]*>)/i, `$1\n  ${baseUrlTag}`);
+    }
+  }
+
+  return updated;
+}
+
+export function detectHtmlOrCloudflareBlock(
+  textSample: string,
+  contentType = '',
+  cfMitigated = '',
+): 'cloudflare-challenge' | 'html-page' | null {
+  const ctLower = String(contentType || '').toLowerCase();
+  const cfLower = String(cfMitigated || '').toLowerCase();
+  const sample = String(textSample || '');
+  const sampleLower = sample.trimStart().toLowerCase();
+
+  if (
+    cfLower.includes('challenge') ||
+    sample.includes('<title>Just a moment...</title>') ||
+    sample.includes('Attention Required! | Cloudflare') ||
+    sample.includes('cf-browser-verification') ||
+    sample.includes('challenges.cloudflare.com') ||
+    sample.includes('_cf_chl_opt') ||
+    sample.includes('cf-chl-widget')
+  ) {
+    return 'cloudflare-challenge';
+  }
+
+  if (
+    ctLower.includes('text/html') ||
+    sampleLower.startsWith('<!doctype html') ||
+    sampleLower.startsWith('<html') ||
+    sampleLower.startsWith('<head') ||
+    sampleLower.startsWith('<body')
+  ) {
+    return 'html-page';
+  }
+
+  return null;
+}
+
+const STREAM_COOKIE_TTL_MS = 30 * 60 * 1000;
+const streamCookieJar = new Map<
+  string,
+  {updatedAt: number; cookies: Map<string, string>}
+>();
+
+function storeStreamCookies(
+  targetUrl: string,
+  setCookieHeaders: Array<string | string[] | undefined>,
+): void {
+  try {
+    const defaultHost = new URL(targetUrl).hostname.toLowerCase();
+    for (const entry of setCookieHeaders) {
+      if (!entry) continue;
+      const list = Array.isArray(entry) ? entry : [String(entry)];
+      for (const rawCookie of list) {
+        const parts = String(rawCookie)
+          .split(';')
+          .map(p => p.trim());
+        const first = parts[0] || '';
+        const eqIdx = first.indexOf('=');
+        if (eqIdx <= 0) continue;
+        const name = first.slice(0, eqIdx).trim();
+        const val = first.slice(eqIdx + 1).trim();
+        if (!name) continue;
+        let domain = defaultHost;
+        for (const attr of parts.slice(1)) {
+          const [ak, av] = attr.split('=');
+          if (ak && ak.trim().toLowerCase() === 'domain' && av?.trim()) {
+            const candidate = av.trim().replace(/^\.+/, '').toLowerCase();
+            if (
+              defaultHost === candidate ||
+              defaultHost.endsWith(`.${candidate}`)
+            ) {
+              domain = candidate;
+            }
+          }
+        }
+        let domainEntry = streamCookieJar.get(domain);
+        if (!domainEntry) {
+          domainEntry = {updatedAt: Date.now(), cookies: new Map()};
+          streamCookieJar.set(domain, domainEntry);
+        }
+        domainEntry.updatedAt = Date.now();
+        if (!val) {
+          domainEntry.cookies.delete(name);
+        } else {
+          domainEntry.cookies.set(name, val);
+        }
+        if (domainEntry.cookies.size > 20) {
+          const firstKey = domainEntry.cookies.keys().next().value;
+          if (firstKey) domainEntry.cookies.delete(firstKey);
+        }
+      }
+    }
+    if (streamCookieJar.size > 100) {
+      const oldestKey = streamCookieJar.keys().next().value;
+      if (oldestKey) streamCookieJar.delete(oldestKey);
+    }
+  } catch {
+    // Ignore malformed URLs
+  }
+}
+
+function getStreamCookiesForUrl(targetUrl: string): string {
+  try {
+    const host = new URL(targetUrl).hostname.toLowerCase();
+    const now = Date.now();
+    const matched = new Map<string, string>();
+    for (const [domain, entry] of streamCookieJar.entries()) {
+      if (now - entry.updatedAt > STREAM_COOKIE_TTL_MS) {
+        streamCookieJar.delete(domain);
+        continue;
+      }
+      if (host === domain || host.endsWith(`.${domain}`)) {
+        for (const [k, v] of entry.cookies.entries()) {
+          matched.set(k, v);
+        }
+      }
+    }
+    return Array.from(matched.entries())
+      .map(([k, v]) => `${k}=${v}`)
+      .join('; ');
+  } catch {
+    return '';
+  }
+}
+
+function mergeCookieStrings(primary?: string, fallback?: string): string {
+  const merged = new Map<string, string>();
+  const add = (str?: string) => {
+    for (const part of String(str || '').split(';')) {
+      const eq = part.indexOf('=');
+      if (eq > 0) {
+        const k = part.slice(0, eq).trim();
+        const v = part.slice(eq + 1).trim();
+        if (k) merged.set(k, v);
+      }
+    }
+  };
+  add(fallback);
+  add(primary);
+  return Array.from(merged.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ');
+}
+
 export function isKnownH2OrCdnHost(targetUrl: string): boolean {
   const lower = String(targetUrl || '').toLowerCase();
   return (
@@ -961,261 +1162,338 @@ export async function executeApiProxy(
     );
   };
 
-  const fetchProxyViaHttp2 = (
-    targetUrl: string,
-    reqMethod: string,
-    reqHeaders: Record<string, string>,
-    bodyBuf?: Buffer,
-    redirectMode = 'follow',
-    redirectsLeft = 8,
-    overrideIp = '',
-    timeoutMs = PROXY_DIRECT_TIMEOUT_MS,
-  ): Promise<{
-    status: number;
-    statusText: string;
-    headers: Record<string, string | string[]>;
-    data: Buffer;
-    finalUrl: string;
-  }> =>
-    new Promise((resolve, reject) => {
-      let resolved = false;
-      let client: http2.ClientHttp2Session | undefined;
-      let h2Req: http2.ClientHttp2Stream | undefined;
-      const timer = setTimeout(() => {
-        if (!resolved) {
-          resolved = true;
-          h2Req?.destroy();
-          client?.close();
-          reject(new Error('HTTP/2 proxy timeout'));
-        }
-      }, timeoutMs);
+      const collectedSetCookies: Array<{url: string; values: string[]}> = [];
 
-      try {
-        const parsed = assertSafePublicHttpUrl(targetUrl);
-        if (parsed.protocol !== 'https:') {
-          resolved = true;
-          clearTimeout(timer);
-          reject(new Error('HTTP/2 proxy requires HTTPS target'));
-          return;
-        }
-        const scopedOverrideIp =
-          parsed.hostname.toLowerCase() === initialHostLower ? overrideIp : '';
-        const connectOpts: any = {
-          rejectUnauthorized: false,
-          ...(scopedOverrideIp
-            ? {
-                lookup: createHostScopedLookup(
-                  parsed.hostname,
-                  scopedOverrideIp,
-                ),
+      const fetchProxyViaHttp2Internal = (
+        targetUrl: string,
+        reqMethod: string,
+        reqHeaders: Record<string, string>,
+        bodyBuf?: Buffer,
+        redirectMode = 'follow',
+        redirectsLeft = 8,
+        overrideIp = '',
+        timeoutMs = PROXY_DIRECT_TIMEOUT_MS,
+      ): Promise<{
+        status: number;
+        statusText: string;
+        headers: Record<string, string | string[]>;
+        data: Buffer;
+        finalUrl: string;
+      }> =>
+        new Promise((resolve, reject) => {
+          let resolved = false;
+          let client: http2.ClientHttp2Session | undefined;
+          let h2Req: http2.ClientHttp2Stream | undefined;
+          const timer = setTimeout(() => {
+            if (!resolved) {
+              resolved = true;
+              h2Req?.destroy();
+              client?.close();
+              reject(new Error('HTTP/2 proxy timeout'));
+            }
+          }, timeoutMs);
+
+          try {
+            const parsed = assertSafePublicHttpUrl(targetUrl);
+            if (parsed.protocol !== 'https:') {
+              resolved = true;
+              clearTimeout(timer);
+              reject(new Error('HTTP/2 proxy requires HTTPS target'));
+              return;
+            }
+            const scopedOverrideIp =
+              parsed.hostname.toLowerCase() === initialHostLower
+                ? overrideIp
+                : '';
+            const connectOpts: any = {
+              rejectUnauthorized: false,
+              ...(scopedOverrideIp
+                ? {
+                    lookup: createHostScopedLookup(
+                      parsed.hostname,
+                      scopedOverrideIp,
+                    ),
+                  }
+                : {}),
+            };
+            client = http2.connect(parsed.origin, connectOpts);
+            client.on('error', err => {
+              if (!resolved) {
+                resolved = true;
+                clearTimeout(timer);
+                reject(err);
               }
-            : {}),
-        };
-        client = http2.connect(parsed.origin, connectOpts);
-        client.on('error', err => {
-          if (!resolved) {
-            resolved = true;
-            clearTimeout(timer);
-            reject(err);
+            });
+
+            const upperM = String(reqMethod).toUpperCase();
+            const h2Headers: Record<string, string> = {
+              ':method': upperM,
+              ':scheme': parsed.protocol.replace(':', ''),
+              ':authority': parsed.host,
+              ':path': parsed.pathname + parsed.search,
+            };
+
+            for (const [k, v] of Object.entries(reqHeaders)) {
+              const lower = k.toLowerCase();
+              if (
+                lower === 'host' ||
+                lower === 'connection' ||
+                lower === 'keep-alive' ||
+                lower === 'transfer-encoding' ||
+                lower === 'upgrade' ||
+                lower === 'http2-settings' ||
+                lower === 'accept-encoding'
+              ) {
+                continue;
+              }
+              h2Headers[lower] = String(v);
+            }
+
+            if (
+              bodyBuf &&
+              bodyBuf.length > 0 &&
+              upperM !== 'GET' &&
+              upperM !== 'HEAD'
+            ) {
+              h2Headers['content-length'] = String(bodyBuf.length);
+            }
+
+            h2Req = client.request(h2Headers);
+            let respHeaders: Record<string, any> = {};
+            const chunks: Buffer[] = [];
+
+            h2Req.on('response', h => {
+              respHeaders = h;
+            });
+            h2Req.on('data', chunk => {
+              chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+            });
+            h2Req.on('end', () => {
+              if (!resolved) {
+                resolved = true;
+                clearTimeout(timer);
+                client?.close();
+                const statusCode = Number(respHeaders[':status'] || 200);
+                if (respHeaders['set-cookie']) {
+                  const rawList = Array.isArray(respHeaders['set-cookie'])
+                    ? respHeaders['set-cookie'].map(String)
+                    : [String(respHeaders['set-cookie'])];
+                  collectedSetCookies.push({url: targetUrl, values: rawList});
+                }
+                if (
+                  redirectMode !== 'manual' &&
+                  statusCode >= 300 &&
+                  statusCode < 400 &&
+                  respHeaders['location'] &&
+                  redirectsLeft > 0
+                ) {
+                  const nextUrlObj = assertSafePublicHttpUrl(
+                    new URL(
+                      String(respHeaders['location']),
+                      targetUrl,
+                    ).toString(),
+                  );
+                  const nextUrl = nextUrlObj.toString();
+                  const nextMethod =
+                    statusCode === 307 || statusCode === 308 ? upperM : 'GET';
+                  const nextBody =
+                    statusCode === 307 || statusCode === 308
+                      ? bodyBuf
+                      : undefined;
+                  const mergedHeaders = {...reqHeaders};
+                  if (respHeaders['set-cookie']) {
+                    const cookieKey =
+                      Object.keys(mergedHeaders).find(
+                        k => k.toLowerCase() === 'cookie',
+                      ) || 'Cookie';
+                    mergedHeaders[cookieKey] = mergeCookiesFromSetCookie(
+                      mergedHeaders[cookieKey],
+                      respHeaders['set-cookie'],
+                    );
+                  }
+                  return resolve(
+                    fetchProxyViaHttp2Internal(
+                      nextUrl,
+                      nextMethod,
+                      mergedHeaders,
+                      nextBody,
+                      redirectMode,
+                      redirectsLeft - 1,
+                      nextUrlObj.hostname.toLowerCase() === initialHostLower
+                        ? overrideIp
+                        : '',
+                      timeoutMs,
+                    ),
+                  );
+                }
+
+                const cleanHeaders: Record<string, string | string[]> = {};
+                for (const [hk, hv] of Object.entries(respHeaders)) {
+                  if (hk.startsWith(':') || hv === undefined) continue;
+                  cleanHeaders[hk.toLowerCase()] = hv as string | string[];
+                }
+                const finalHost = parsed.hostname.toLowerCase();
+                const matchingCookies = collectedSetCookies.flatMap(entry => {
+                  try {
+                    const eh = new URL(entry.url).hostname.toLowerCase();
+                    return eh === finalHost || finalHost.endsWith(`.${eh}`)
+                      ? entry.values
+                      : [];
+                  } catch {
+                    return [];
+                  }
+                });
+                if (matchingCookies.length > 0) {
+                  cleanHeaders['set-cookie'] = matchingCookies;
+                }
+
+                resolve({
+                  status: statusCode,
+                  statusText: '',
+                  headers: cleanHeaders,
+                  data: Buffer.concat(chunks),
+                  finalUrl: targetUrl,
+                });
+              }
+            });
+            h2Req.on('error', err => {
+              if (!resolved) {
+                resolved = true;
+                clearTimeout(timer);
+                client?.close();
+                reject(err);
+              }
+            });
+
+            if (
+              bodyBuf &&
+              bodyBuf.length > 0 &&
+              upperM !== 'GET' &&
+              upperM !== 'HEAD'
+            ) {
+              h2Req.write(bodyBuf);
+            }
+            h2Req.end();
+          } catch (err) {
+            if (!resolved) {
+              resolved = true;
+              clearTimeout(timer);
+              client?.close();
+              reject(err);
+            }
           }
         });
 
-        const upperM = String(reqMethod).toUpperCase();
-        const h2Headers: Record<string, string> = {
-          ':method': upperM,
-          ':scheme': parsed.protocol.replace(':', ''),
-          ':authority': parsed.host,
-          ':path': parsed.pathname + parsed.search,
-        };
+      const fetchProxyViaHttp2 = (
+        targetUrl: string,
+        reqMethod: string,
+        reqHeaders: Record<string, string>,
+        bodyBuf?: Buffer,
+        redirectMode = 'follow',
+        redirectsLeft = 8,
+        overrideIp = '',
+        timeoutMs = PROXY_DIRECT_TIMEOUT_MS,
+      ) => {
+        collectedSetCookies.length = 0;
+        return fetchProxyViaHttp2Internal(
+          targetUrl,
+          reqMethod,
+          reqHeaders,
+          bodyBuf,
+          redirectMode,
+          redirectsLeft,
+          overrideIp,
+          timeoutMs,
+        );
+      };
 
-        for (const [k, v] of Object.entries(reqHeaders)) {
-          const lower = k.toLowerCase();
+      const fetchProxyViaHttp1 = async (
+        overrideIp = '',
+        proxyUrl = '',
+        timeoutMs = PROXY_DIRECT_TIMEOUT_MS,
+      ) => {
+        let currentUrl = url;
+        let currentMethod = method;
+        let currentBody = bodyBuffer;
+        const currentHeaders = {...outgoingHeaders};
+        const maxHops = redirect === 'manual' ? 0 : 8;
+        const hopCookies: Array<{url: string; values: string[]}> = [];
+
+        for (let hop = 0; hop <= maxHops; hop++) {
+          const parsed = assertSafePublicHttpUrl(currentUrl);
+          const scopedOverrideIp =
+            parsed.hostname.toLowerCase() === initialHostLower
+              ? overrideIp
+              : '';
+          const agent = proxyUrl
+            ? await getSocksAgent(proxyUrl)
+            : parsed.protocol === 'https:'
+              ? createIpScopedHttpsAgent(parsed.hostname, scopedOverrideIp)
+              : createIpScopedHttpAgent(parsed.hostname, scopedOverrideIp);
+          const resHop = await nativeHttpRequestBuffer({
+            url: currentUrl,
+            method: currentMethod,
+            headers: currentHeaders,
+            body: currentBody,
+            timeoutMs,
+            agent,
+            decompress: true,
+          });
+
+          if (resHop.headers?.['set-cookie']) {
+            const rawList = Array.isArray(resHop.headers['set-cookie'])
+              ? resHop.headers['set-cookie'].map(String)
+              : [String(resHop.headers['set-cookie'])];
+            hopCookies.push({url: currentUrl, values: rawList});
+          }
+
           if (
-            lower === 'host' ||
-            lower === 'connection' ||
-            lower === 'keep-alive' ||
-            lower === 'transfer-encoding' ||
-            lower === 'upgrade' ||
-            lower === 'http2-settings' ||
-            lower === 'accept-encoding'
+            redirect !== 'manual' &&
+            resHop.status >= 300 &&
+            resHop.status < 400 &&
+            resHop.headers?.location &&
+            hop < maxHops
           ) {
+            if (resHop.headers['set-cookie']) {
+              const cookieKey =
+                Object.keys(currentHeaders).find(
+                  k => k.toLowerCase() === 'cookie',
+                ) || 'Cookie';
+              currentHeaders[cookieKey] = mergeCookiesFromSetCookie(
+                currentHeaders[cookieKey],
+                resHop.headers['set-cookie'],
+              );
+            }
+            currentUrl = assertSafePublicHttpUrl(
+              new URL(String(resHop.headers.location), currentUrl).toString(),
+            ).toString();
+            if (resHop.status !== 307 && resHop.status !== 308) {
+              currentMethod = 'GET';
+              currentBody = undefined;
+            }
             continue;
           }
-          h2Headers[lower] = String(v);
-        }
 
-        if (
-          bodyBuf &&
-          bodyBuf.length > 0 &&
-          upperM !== 'GET' &&
-          upperM !== 'HEAD'
-        ) {
-          h2Headers['content-length'] = String(bodyBuf.length);
-        }
-
-        h2Req = client.request(h2Headers);
-        let respHeaders: Record<string, any> = {};
-        const chunks: Buffer[] = [];
-
-        h2Req.on('response', h => {
-          respHeaders = h;
-        });
-        h2Req.on('data', chunk => {
-          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-        });
-        h2Req.on('end', () => {
-          if (!resolved) {
-            resolved = true;
-            clearTimeout(timer);
-            client?.close();
-            const statusCode = Number(respHeaders[':status'] || 200);
-            if (
-              redirectMode !== 'manual' &&
-              statusCode >= 300 &&
-              statusCode < 400 &&
-              respHeaders['location'] &&
-              redirectsLeft > 0
-            ) {
-              const nextUrlObj = assertSafePublicHttpUrl(
-                new URL(String(respHeaders['location']), targetUrl).toString(),
-              );
-              const nextUrl = nextUrlObj.toString();
-              const nextMethod =
-                statusCode === 307 || statusCode === 308 ? upperM : 'GET';
-              const nextBody =
-                statusCode === 307 || statusCode === 308 ? bodyBuf : undefined;
-              const mergedHeaders = {...reqHeaders};
-              if (respHeaders['set-cookie']) {
-                const cookieKey =
-                  Object.keys(mergedHeaders).find(
-                    k => k.toLowerCase() === 'cookie',
-                  ) || 'Cookie';
-                mergedHeaders[cookieKey] = mergeCookiesFromSetCookie(
-                  mergedHeaders[cookieKey],
-                  respHeaders['set-cookie'],
-                );
-              }
-              return resolve(
-                fetchProxyViaHttp2(
-                  nextUrl,
-                  nextMethod,
-                  mergedHeaders,
-                  nextBody,
-                  redirectMode,
-                  redirectsLeft - 1,
-                  nextUrlObj.hostname.toLowerCase() === initialHostLower
-                    ? overrideIp
-                    : '',
-                  timeoutMs,
-                ),
-              );
+          const finalHost = parsed.hostname.toLowerCase();
+          const matchingCookies = hopCookies.flatMap(entry => {
+            try {
+              const eh = new URL(entry.url).hostname.toLowerCase();
+              return eh === finalHost || finalHost.endsWith(`.${eh}`)
+                ? entry.values
+                : [];
+            } catch {
+              return [];
             }
-
-            const cleanHeaders: Record<string, string | string[]> = {};
-            for (const [hk, hv] of Object.entries(respHeaders)) {
-              if (hk.startsWith(':') || hv === undefined) continue;
-              cleanHeaders[hk.toLowerCase()] = hv as string | string[];
-            }
-
-            resolve({
-              status: statusCode,
-              statusText: '',
-              headers: cleanHeaders,
-              data: Buffer.concat(chunks),
-              finalUrl: targetUrl,
-            });
+          });
+          if (matchingCookies.length > 0) {
+            resHop.headers['set-cookie'] = matchingCookies;
           }
-        });
-        h2Req.on('error', err => {
-          if (!resolved) {
-            resolved = true;
-            clearTimeout(timer);
-            client?.close();
-            reject(err);
-          }
-        });
 
-        if (
-          bodyBuf &&
-          bodyBuf.length > 0 &&
-          upperM !== 'GET' &&
-          upperM !== 'HEAD'
-        ) {
-          h2Req.write(bodyBuf);
+          (resHop as any).finalUrl = currentUrl;
+          return resHop;
         }
-        h2Req.end();
-      } catch (err) {
-        if (!resolved) {
-          resolved = true;
-          clearTimeout(timer);
-          client?.close();
-          reject(err);
-        }
-      }
-    });
-
-  const fetchProxyViaHttp1 = async (
-    overrideIp = '',
-    proxyUrl = '',
-    timeoutMs = PROXY_DIRECT_TIMEOUT_MS,
-  ) => {
-    let currentUrl = url;
-    let currentMethod = method;
-    let currentBody = bodyBuffer;
-    const currentHeaders = {...outgoingHeaders};
-    const maxHops = redirect === 'manual' ? 0 : 8;
-
-    for (let hop = 0; hop <= maxHops; hop++) {
-      const parsed = assertSafePublicHttpUrl(currentUrl);
-      const scopedOverrideIp =
-        parsed.hostname.toLowerCase() === initialHostLower ? overrideIp : '';
-      const agent = proxyUrl
-        ? await getSocksAgent(proxyUrl)
-        : parsed.protocol === 'https:'
-          ? createIpScopedHttpsAgent(parsed.hostname, scopedOverrideIp)
-          : createIpScopedHttpAgent(parsed.hostname, scopedOverrideIp);
-      const resHop = await nativeHttpRequestBuffer({
-        url: currentUrl,
-        method: currentMethod,
-        headers: currentHeaders,
-        body: currentBody,
-        timeoutMs,
-        agent,
-        decompress: true,
-      });
-
-      if (
-        redirect !== 'manual' &&
-        resHop.status >= 300 &&
-        resHop.status < 400 &&
-        resHop.headers?.location &&
-        hop < maxHops
-      ) {
-        if (resHop.headers['set-cookie']) {
-          const cookieKey =
-            Object.keys(currentHeaders).find(
-              k => k.toLowerCase() === 'cookie',
-            ) || 'Cookie';
-          currentHeaders[cookieKey] = mergeCookiesFromSetCookie(
-            currentHeaders[cookieKey],
-            resHop.headers['set-cookie'],
-          );
-        }
-        currentUrl = assertSafePublicHttpUrl(
-          new URL(String(resHop.headers.location), currentUrl).toString(),
-        ).toString();
-        if (resHop.status !== 307 && resHop.status !== 308) {
-          currentMethod = 'GET';
-          currentBody = undefined;
-        }
-        continue;
-      }
-
-      (resHop as any).finalUrl = currentUrl;
-      return resHop;
-    }
-    throw new Error('Too many redirects');
-  };
+        throw new Error('Too many redirects');
+      };
 
   const targetHostLower = initialHostLower;
   const cachedIpEntry = workingEdgeIpCache.get(targetHostLower);
@@ -1595,6 +1873,9 @@ export function openHttp2Stream(
       h2Req.on('response', respHeaders => {
         if (settled) return;
         const statusCode = Number(respHeaders[':status'] || 200);
+        if (respHeaders['set-cookie']) {
+          storeStreamCookies(targetUrl, [respHeaders['set-cookie']]);
+        }
 
         if (
           statusCode >= 300 &&
@@ -1638,6 +1919,7 @@ export function openHttp2Stream(
         const normalizedHeaders: Record<string, string> = {};
         for (const [hk, hv] of Object.entries(respHeaders)) {
           if (hk.startsWith(':') || hv === undefined) continue;
+          if (hk.toLowerCase() === 'set-cookie') continue;
           normalizedHeaders[hk.toLowerCase()] = Array.isArray(hv)
             ? hv.join(', ')
             : String(hv);
@@ -1712,6 +1994,10 @@ export async function openHttp1Stream(
       agent,
     });
 
+    if (upstream.headers?.['set-cookie']) {
+      storeStreamCookies(currentUrl, [upstream.headers['set-cookie']]);
+    }
+
     if (
       upstream.status >= 300 &&
       upstream.status < 400 &&
@@ -1743,6 +2029,7 @@ export async function openHttp1Stream(
     const normalizedHeaders: Record<string, string> = {};
     for (const [hk, hv] of Object.entries(upstream.headers || {})) {
       if (hv === undefined) continue;
+      if (hk.toLowerCase() === 'set-cookie') continue;
       normalizedHeaders[hk.toLowerCase()] = Array.isArray(hv)
         ? hv.join(', ')
         : String(hv);
@@ -1851,7 +2138,11 @@ export async function openStreamWithBypass(
 
   if (
     ENV_STREAM_PROXY_URL &&
-    (!lastResult || isRetryableStreamStatus(lastResult.status, isH2Cdn))
+    (!lastResult ||
+      lastResult.status === 403 ||
+      lastResult.status === 429 ||
+      lastResult.status === 503 ||
+      isRetryableStreamStatus(lastResult.status, isH2Cdn))
   ) {
     try {
       const resObj = await openHttp1Stream(
@@ -1872,6 +2163,87 @@ export async function openStreamWithBypass(
   }
 
   return lastResult;
+}
+
+async function readStreamPreviewText(
+  stream: NodeJS.ReadableStream,
+  maxBytes = 4096,
+): Promise<string> {
+  const previewChunks: Buffer[] = [];
+  let totalBytes = 0;
+  try {
+    for await (const chunk of stream) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      previewChunks.push(buf);
+      totalBytes += buf.length;
+      if (totalBytes >= maxBytes) break;
+    }
+  } catch {
+    // Ignore preview read errors
+  }
+  return Buffer.concat(previewChunks).slice(0, maxBytes).toString('utf8');
+}
+
+function peekFirstStreamChunk(
+  stream: NodeJS.ReadableStream,
+  destroyOriginal: () => void,
+): Promise<{
+  firstChunk: Buffer | null;
+  ended: boolean;
+  wrapStream: () => NodeJS.ReadableStream;
+}> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const onData = (chunk: Buffer | Uint8Array | string) => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      (stream as any).pause?.();
+      const firstBuf = Buffer.isBuffer(chunk)
+        ? chunk
+        : Buffer.from(chunk as any);
+      resolve({
+        firstChunk: firstBuf,
+        ended: false,
+        wrapStream: () => {
+          const pt = new PassThrough();
+          pt.write(firstBuf);
+          stream.on('error', err => pt.destroy(err));
+          stream.pipe(pt);
+          return pt;
+        },
+      });
+    };
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      resolve({
+        firstChunk: null,
+        ended: true,
+        wrapStream: () => {
+          const pt = new PassThrough();
+          pt.end();
+          return pt;
+        },
+      });
+    };
+    const onError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      destroyOriginal();
+      reject(err);
+    };
+    const cleanupListeners = () => {
+      stream.removeListener('data', onData);
+      stream.removeListener('end', onEnd);
+      stream.removeListener('error', onError);
+    };
+    stream.on('data', onData);
+    stream.on('end', onEnd);
+    stream.on('error', onError);
+  });
 }
 
 export type StreamProxyOutcome =
@@ -1930,6 +2302,20 @@ export async function prepareStreamProxyResponse(params: {
     setHeaderCaseInsensitive(outgoingHeaders, k, v);
   }
 
+  const jarCookie = getStreamCookiesForUrl(targetUrl);
+  if (jarCookie) {
+    const existingCookieKey = Object.keys(outgoingHeaders).find(
+      k => k.toLowerCase() === 'cookie',
+    );
+    const mergedCookie = mergeCookieStrings(
+      existingCookieKey ? outgoingHeaders[existingCookieKey] : '',
+      jarCookie,
+    );
+    if (mergedCookie) {
+      setHeaderCaseInsensitive(outgoingHeaders, 'Cookie', mergedCookie);
+    }
+  }
+
   if (rangeHeader) {
     setHeaderCaseInsensitive(outgoingHeaders, 'Range', rangeHeader);
   }
@@ -1982,36 +2368,24 @@ export async function prepareStreamProxyResponse(params: {
     contentType.includes('text/vtt');
 
   if (
-    (upstream.status === 403 ||
-      upstream.status === 429 ||
-      upstream.status === 503) &&
-    (cfMitigated.includes('challenge') || contentType.includes('text/html'))
+    upstream.status === 403 ||
+    upstream.status === 426 ||
+    upstream.status === 429 ||
+    upstream.status === 503
   ) {
-    let isChallenge = cfMitigated.includes('challenge');
-    if (!isChallenge && normalizedMethod !== 'HEAD') {
-      const previewChunks: Buffer[] = [];
-      let totalBytes = 0;
-      try {
-        for await (const chunk of upstream.stream) {
-          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-          previewChunks.push(buf);
-          totalBytes += buf.length;
-          if (totalBytes >= 4096) break;
-        }
-      } catch {
-        // Ignore preview read errors
-      }
-      const previewText = Buffer.concat(previewChunks)
-        .slice(0, 4096)
-        .toString('utf8');
-      isChallenge =
-        previewText.includes('<title>Just a moment...</title>') ||
-        previewText.includes('Attention Required! | Cloudflare') ||
-        previewText.includes('cf-browser-verification') ||
-        previewText.includes('challenges.cloudflare.com');
-    }
+    const cfFromHeader = cfMitigated.includes('challenge');
+    const previewText =
+      !cfFromHeader && normalizedMethod !== 'HEAD'
+        ? await readStreamPreviewText(upstream.stream, 4096)
+        : '';
     upstream.destroy();
-    if (isChallenge) {
+
+    const blockKind = detectHtmlOrCloudflareBlock(
+      previewText,
+      contentType,
+      cfMitigated,
+    );
+    if (blockKind === 'cloudflare-challenge') {
       return {
         kind: 'buffered',
         status: upstream.status,
@@ -2019,14 +2393,30 @@ export async function prepareStreamProxyResponse(params: {
           'Content-Type': 'text/plain; charset=utf-8',
           'X-Proxy-Blocked-Reason': 'cloudflare-challenge',
         },
-        body: `Cloudflare verification challenge (HTTP ${upstream.status}) blocked the server proxy IP. Try direct browser playback, switch server, or open externally.`,
+        body: `Cloudflare verification challenge (HTTP ${upstream.status}) blocked the proxy server IP. Try switching server or opening in Vega Android / external player.`,
+      };
+    }
+    if (upstream.status === 426) {
+      return {
+        kind: 'buffered',
+        status: 426,
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'X-Proxy-Blocked-Reason': 'upstream-block',
+        },
+        body: 'Upstream media CDN rejected the proxy server request (HTTP 426). Try switching server or opening in Vega Android / external player.',
       };
     }
     return {
       kind: 'buffered',
       status: upstream.status,
-      headers: {'Content-Type': 'text/plain; charset=utf-8'},
-      body: `Upstream returned HTTP ${upstream.status} (${contentType || 'HTML response'})`,
+      headers: {
+        'Content-Type': 'text/plain; charset=utf-8',
+        ...(upstream.status === 403
+          ? {'X-Proxy-Blocked-Reason': 'upstream-block'}
+          : {}),
+      },
+      body: `Upstream returned HTTP ${upstream.status} (${contentType || 'error response'})`,
     };
   }
 
@@ -2039,11 +2429,34 @@ export async function prepareStreamProxyResponse(params: {
     !isTextSub &&
     contentType.includes('text/html')
   ) {
+    const previewText =
+      normalizedMethod !== 'HEAD'
+        ? await readStreamPreviewText(upstream.stream, 4096)
+        : '';
     upstream.destroy();
+    const blockKind = detectHtmlOrCloudflareBlock(
+      previewText,
+      contentType,
+      cfMitigated,
+    );
+    if (blockKind === 'cloudflare-challenge') {
+      return {
+        kind: 'buffered',
+        status: 403,
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'X-Proxy-Blocked-Reason': 'cloudflare-challenge',
+        },
+        body: 'Cloudflare verification challenge blocked the proxy server IP. Try switching server or opening in Vega Android / external player.',
+      };
+    }
     return {
       kind: 'buffered',
       status: 415,
-      headers: {'Content-Type': 'text/plain; charset=utf-8'},
+      headers: {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'X-Proxy-Blocked-Reason': 'html-response',
+      },
       body: 'Upstream returned an HTML webpage instead of a media stream',
     };
   }
@@ -2078,6 +2491,33 @@ export async function prepareStreamProxyResponse(params: {
         body: rewritten,
       };
     }
+    const blockKind = detectHtmlOrCloudflareBlock(
+      rawText.slice(0, 4096),
+      contentType,
+      cfMitigated,
+    );
+    if (blockKind === 'cloudflare-challenge') {
+      return {
+        kind: 'buffered',
+        status: 403,
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'X-Proxy-Blocked-Reason': 'cloudflare-challenge',
+        },
+        body: 'Cloudflare verification challenge blocked the HLS playlist request on the proxy server IP.',
+      };
+    }
+    if (blockKind === 'html-page') {
+      return {
+        kind: 'buffered',
+        status: 415,
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'X-Proxy-Blocked-Reason': 'html-response',
+        },
+        body: 'Upstream returned an HTML webpage instead of an HLS (.m3u8) playlist',
+      };
+    }
     const headers: Record<string, string> = {};
     if (upstream.headers['content-type']) {
       headers['Content-Type'] = String(upstream.headers['content-type']);
@@ -2086,6 +2526,66 @@ export async function prepareStreamProxyResponse(params: {
       kind: 'buffered',
       status: upstream.status,
       headers,
+      body: rawBuffer,
+    };
+  }
+
+  if (
+    isMpd &&
+    upstream.status >= 200 &&
+    upstream.status < 300 &&
+    normalizedMethod !== 'HEAD'
+  ) {
+    const chunks: Buffer[] = [];
+    for await (const chunk of upstream.stream) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    upstream.destroy();
+    const rawBuffer = Buffer.concat(chunks);
+    const rawText = rawBuffer.toString('utf8');
+    if (/<MPD[\s>]/i.test(rawText)) {
+      const rewritten = rewriteMpdManifest(rawText, finalUrl);
+      return {
+        kind: 'buffered',
+        status: upstream.status,
+        headers: {
+          'Content-Type': 'application/dash+xml',
+          'Cache-Control': 'no-cache',
+        },
+        body: rewritten,
+      };
+    }
+    const blockKind = detectHtmlOrCloudflareBlock(
+      rawText.slice(0, 4096),
+      contentType,
+      cfMitigated,
+    );
+    if (blockKind === 'cloudflare-challenge') {
+      return {
+        kind: 'buffered',
+        status: 403,
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'X-Proxy-Blocked-Reason': 'cloudflare-challenge',
+        },
+        body: 'Cloudflare verification challenge blocked the DASH manifest request on the proxy server IP.',
+      };
+    }
+    if (blockKind === 'html-page') {
+      return {
+        kind: 'buffered',
+        status: 415,
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'X-Proxy-Blocked-Reason': 'html-response',
+        },
+        body: 'Upstream returned an HTML webpage instead of a DASH (.mpd) manifest',
+      };
+    }
+    return {
+      kind: 'buffered',
+      status: upstream.status,
+      headers: {'Content-Type': 'application/dash+xml'},
       body: rawBuffer,
     };
   }
@@ -2155,6 +2655,75 @@ export async function prepareStreamProxyResponse(params: {
       status: upstream.status,
       headers: outHeaders,
       body: Buffer.alloc(0),
+    };
+  }
+
+  // Peek first chunk on non-download 2xx media/segment streams so HTML challenge pages or ZIP archives never reach the player as video bytes
+  if (!isDownload && upstream.status >= 200 && upstream.status < 300) {
+    const peeked = await peekFirstStreamChunk(upstream.stream, upstream.destroy);
+    if (peeked.firstChunk && peeked.firstChunk.length > 0) {
+      const sampleText = peeked.firstChunk.slice(0, 2048).toString('utf8');
+      const blockKind = detectHtmlOrCloudflareBlock(
+        sampleText,
+        contentType,
+        cfMitigated,
+      );
+      if (blockKind === 'cloudflare-challenge') {
+        upstream.destroy();
+        return {
+          kind: 'buffered',
+          status: 403,
+          headers: {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'X-Proxy-Blocked-Reason': 'cloudflare-challenge',
+          },
+          body: 'Cloudflare verification challenge blocked the proxy server IP while loading media.',
+        };
+      }
+      if (blockKind === 'html-page') {
+        upstream.destroy();
+        return {
+          kind: 'buffered',
+          status: 415,
+          headers: {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'X-Proxy-Blocked-Reason': 'html-response',
+          },
+          body: 'Upstream returned an HTML webpage instead of a media stream',
+        };
+      }
+      if (
+        !isTextSub &&
+        peeked.firstChunk.length >= 4 &&
+        peeked.firstChunk[0] === 0x50 &&
+        peeked.firstChunk[1] === 0x4b &&
+        (peeked.firstChunk[2] === 0x03 || peeked.firstChunk[2] === 0x05) &&
+        (peeked.firstChunk[3] === 0x04 || peeked.firstChunk[3] === 0x06)
+      ) {
+        upstream.destroy();
+        return {
+          kind: 'buffered',
+          status: 415,
+          headers: {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'X-Proxy-Blocked-Reason': 'zip-archive',
+          },
+          body: 'Upstream returned a compressed ZIP archive instead of a direct video stream',
+        };
+      }
+    }
+    const wrapped = peeked.wrapStream();
+    return {
+      kind: 'stream',
+      status: upstream.status,
+      headers: outHeaders,
+      stream: wrapped,
+      destroy: () => {
+        try {
+          (wrapped as any).destroy?.();
+        } catch {}
+        upstream.destroy();
+      },
     };
   }
 

@@ -262,6 +262,11 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
   const triedDecoderStagesRef = useRef<Set<string>>(new Set());
   const lastProxyErrorUrlRef = useRef<string>('');
   const lastProxyDiagnosticRef = useRef<string>('');
+  const lastProxyBlockedReasonRef = useRef<string>('');
+  const inspectProxyPromiseRef = useRef<{
+    url: string;
+    promise: Promise<string | null>;
+  } | null>(null);
   const [probedAudioTracks, setProbedAudioTracks] = useState<AudioTrackItem[]>([]);
   const [probedSubTracks, setProbedSubTracks] = useState<SubtitleTrackItem[]>([]);
   const [probedResolution, setProbedResolution] = useState<string>('');
@@ -444,16 +449,23 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
         ? ['', remoteBackendBase]
         : [''];
     (async () => {
+      let bestProbe = false;
       for (const base of candidates) {
         try {
           const r = await fetch(`${base}/api/health`);
           if (r.ok) {
             const info = await r.json();
             if (cancelled) return;
-            setProbeAvailable(info?.ffprobeAvailable !== false);
+            if (info?.ffprobeAvailable !== false) {
+              bestProbe = true;
+              setProbeAvailable(true);
+            }
             if (info?.ffmpegAvailable !== false) {
               setApiBaseUrl(base);
               setTranscodeAvailable(true);
+              if (info?.ffprobeAvailable === false) {
+                setProbeAvailable(bestProbe);
+              }
               return;
             }
           }
@@ -462,8 +474,8 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
         }
       }
       if (!cancelled) {
-        setProbeAvailable(prev => (prev === null ? false : prev));
-        setTranscodeAvailable(prev => (prev === null ? false : prev));
+        setProbeAvailable(bestProbe);
+        setTranscodeAvailable(false);
       }
     })();
     return () => {
@@ -477,6 +489,8 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     triedDecoderStagesRef.current = new Set();
     lastProxyErrorUrlRef.current = '';
     lastProxyDiagnosticRef.current = '';
+    lastProxyBlockedReasonRef.current = '';
+    inspectProxyPromiseRef.current = null;
     setPlaybackError(null);
     setRawVideoTime(0);
     setRawVideoDuration(0);
@@ -757,59 +771,127 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
       ? remoteBackendBase
       : apiBaseUrl || '';
 
+  const formatProxyFailureMessage = useCallback(
+    (
+      status: number,
+      blockedReasonRaw: string,
+      rawText: string,
+      proxyLabel: string,
+    ): {formatted: string; reason: string} => {
+      const blockedReason = blockedReasonRaw.trim().toLowerCase();
+      const detail = rawText.trim().slice(0, 180);
+      const lowerDetail = detail.toLowerCase();
+      if (
+        blockedReason === 'cloudflare-challenge' ||
+        detail.includes('<title>Just a moment...</title>') ||
+        detail.includes('Cloudflare verification challenge') ||
+        lowerDetail.includes('cf-browser-verification') ||
+        lowerDetail.includes('challenges.cloudflare.com') ||
+        lowerDetail.includes('attention required! | cloudflare')
+      ) {
+        return {
+          reason: 'cloudflare-challenge',
+          formatted: `Cloudflare verification challenge (HTTP ${status}) blocked the proxy server IP. Try switching server or opening in Vega Android / external player.`,
+        };
+      }
+      if (
+        status === 426 ||
+        blockedReason === 'upstream-block' ||
+        (status === 403 && detail.includes('nginx'))
+      ) {
+        return {
+          reason: 'upstream-block',
+          formatted: `Upstream CDN blocked the proxy server IP (HTTP ${status}) via ${proxyLabel}. Try switching server or opening in Vega Android / external player.`,
+        };
+      }
+      if (blockedReason === 'zip-archive') {
+        return {
+          reason: 'zip-archive',
+          formatted:
+            'This server returned a compressed ZIP archive instead of a direct video stream. Switch server or open externally.',
+        };
+      }
+      if (status === 415 || blockedReason === 'html-response') {
+        return {
+          reason: 'html-response',
+          formatted:
+            'Upstream returned an HTML webpage instead of a playable video stream. Try another server.',
+        };
+      }
+      return {
+        reason: blockedReason || `http-${status}`,
+        formatted: `Stream failed with HTTP ${status}${detail ? `: ${detail}` : ''}`,
+      };
+    },
+    [],
+  );
+
   const inspectProxyFailure = useCallback(
-    async (
+    (
       targetDiagnosticUrl: string,
       expectedStreamLink?: string,
       updateStateOnComplete = true,
     ): Promise<string | null> => {
       if (!targetDiagnosticUrl || targetDiagnosticUrl.startsWith('blob:')) {
-        return null;
+        return Promise.resolve(null);
       }
-      try {
-        const res = await fetch(targetDiagnosticUrl, {
-          headers: {Range: 'bytes=0-1'},
+
+      const applyDiagnosticToState = (formatted: string) => {
+        setPlaybackError(prev => {
+          if (
+            !prev ||
+            (expectedStreamLink && selectedStream?.link !== expectedStreamLink)
+          ) {
+            return prev;
+          }
+          return formatted;
         });
-        if (res.status < 400) return null;
-        const blockedReason = (
-          res.headers.get('X-Proxy-Blocked-Reason') || ''
-        ).toLowerCase();
-        const rawText = (await res.text().catch(() => '')).trim();
-        const detail = rawText.slice(0, 180);
-        let formatted: string;
-        if (
-          blockedReason === 'cloudflare-challenge' ||
-          detail.includes('<title>Just a moment...</title>') ||
-          detail.includes('Cloudflare verification challenge') ||
-          detail.includes('cf-browser-verification')
-        ) {
-          formatted = `Cloudflare verification challenge (HTTP ${res.status}) blocked the proxy server IP. Try switching server or opening in Vega Android / external player.`;
-        } else if (res.status === 426) {
-          formatted = `Upstream CDN returned HTTP 426${detail ? ` (${detail})` : ''} via ${streamProxyBase || 'proxy backend'}. Try switching server or retry in a moment.`;
-        } else if (res.status === 415) {
-          formatted =
-            'Upstream returned an HTML webpage instead of a playable video stream. Try another server.';
-        } else {
-          formatted = `Stream failed with HTTP ${res.status}${detail ? `: ${detail}` : ''}`;
-        }
-        lastProxyDiagnosticRef.current = formatted;
+      };
+
+      const existing = inspectProxyPromiseRef.current;
+      if (existing && existing.url === targetDiagnosticUrl) {
         if (updateStateOnComplete) {
-          setPlaybackError(prev => {
-            if (
-              !prev ||
-              (expectedStreamLink && selectedStream?.link !== expectedStreamLink)
-            ) {
-              return prev;
-            }
+          return existing.promise.then(formatted => {
+            if (formatted) applyDiagnosticToState(formatted);
             return formatted;
           });
         }
-        return formatted;
-      } catch {
-        return null;
+        return existing.promise;
       }
+
+      const run = (async (): Promise<string | null> => {
+        try {
+          const res = await fetch(targetDiagnosticUrl, {
+            headers: {Range: 'bytes=0-1023'},
+          });
+          if (res.status < 400) return null;
+          const blockedReason =
+            res.headers.get('X-Proxy-Blocked-Reason') || '';
+          const rawText = await res.text().catch(() => '');
+          const {formatted, reason} = formatProxyFailureMessage(
+            res.status,
+            blockedReason,
+            rawText,
+            streamProxyBase || 'proxy backend',
+          );
+          lastProxyBlockedReasonRef.current = reason;
+          lastProxyDiagnosticRef.current = formatted;
+          if (updateStateOnComplete) {
+            applyDiagnosticToState(formatted);
+          }
+          return formatted;
+        } catch {
+          return null;
+        }
+      })();
+
+      inspectProxyPromiseRef.current = {
+        url: targetDiagnosticUrl,
+        promise: run,
+      };
+      return run;
     },
-    [selectedStream?.link, streamProxyBase],
+    [selectedStream?.link, streamProxyBase, formatProxyFailureMessage],
   );
 
   // Build resolved playback URL
@@ -1015,7 +1097,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
             void inspectProxyFailure(
               lastProxyErrorUrlRef.current,
               selectedStream?.link,
-              false,
+              true,
             );
           }
           setUseRawUrlFallback(true);
@@ -1142,56 +1224,102 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
         );
       });
 
+      let hlsMediaRecoverAttempts = 0;
+
       hls.on(Hls.Events.ERROR, (_event, data) => {
-        if (data.fatal) {
-          const tried = triedDecoderStagesRef.current;
-          if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-            hls.recoverMediaError();
-          } else if (
-            !useRemoteProxyFallback &&
-            Boolean(remoteBackendBase) &&
-            streamProxyBase !== remoteBackendBase &&
-            !tried.has('remote')
-          ) {
-            tried.add('remote');
-            if (resolvedVideoUrl.includes('/api/stream-proxy')) {
-              lastProxyErrorUrlRef.current = resolvedVideoUrl;
+        if (!data.fatal) return;
+
+        // Synchronously capture proxy HTTP failure info from hls.js XHR if present
+        const net = data.networkDetails as XMLHttpRequest | undefined;
+        if (net && typeof net.status === 'number' && net.status >= 400) {
+          let blockedReason = '';
+          try {
+            if (typeof net.getResponseHeader === 'function') {
+              blockedReason =
+                net.getResponseHeader('X-Proxy-Blocked-Reason') || '';
             }
-            setUseRemoteProxyFallback(true);
-          } else if (!useRawUrlFallback && !isLocalBlob && !tried.has('raw')) {
-            tried.add('raw');
-            const failedProxyUrl =
-              data.url && data.url.includes('/api/stream-proxy')
-                ? data.url
-                : resolvedVideoUrl.includes('/api/stream-proxy')
-                  ? resolvedVideoUrl
-                  : '';
-            if (failedProxyUrl) {
-              lastProxyErrorUrlRef.current = failedProxyUrl;
+          } catch {}
+          let rawText = '';
+          try {
+            if (
+              (!net.responseType || net.responseType === 'text') &&
+              typeof net.responseText === 'string'
+            ) {
+              rawText = net.responseText.trim();
+            } else if (net.response instanceof ArrayBuffer) {
+              rawText = new TextDecoder()
+                .decode(net.response.slice(0, 512))
+                .trim();
+            }
+          } catch {
+            rawText = '';
+          }
+          const {formatted, reason} = formatProxyFailureMessage(
+            net.status,
+            blockedReason,
+            rawText,
+            streamProxyBase || 'proxy backend',
+          );
+          lastProxyBlockedReasonRef.current = reason;
+          lastProxyDiagnosticRef.current = formatted;
+        }
+
+        const tried = triedDecoderStagesRef.current;
+        if (
+          data.type === Hls.ErrorTypes.MEDIA_ERROR &&
+          hlsMediaRecoverAttempts < 2
+        ) {
+          hlsMediaRecoverAttempts += 1;
+          hls.recoverMediaError();
+          return;
+        }
+
+        if (
+          !useRemoteProxyFallback &&
+          Boolean(remoteBackendBase) &&
+          streamProxyBase !== remoteBackendBase &&
+          !tried.has('remote')
+        ) {
+          tried.add('remote');
+          if (resolvedVideoUrl.includes('/api/stream-proxy')) {
+            lastProxyErrorUrlRef.current = resolvedVideoUrl;
+          }
+          setUseRemoteProxyFallback(true);
+        } else if (!useRawUrlFallback && !isLocalBlob && !tried.has('raw')) {
+          tried.add('raw');
+          const failedProxyUrl =
+            data.url && data.url.includes('/api/stream-proxy')
+              ? data.url
+              : resolvedVideoUrl.includes('/api/stream-proxy')
+                ? resolvedVideoUrl
+                : '';
+          if (failedProxyUrl) {
+            lastProxyErrorUrlRef.current = failedProxyUrl;
+            if (!lastProxyDiagnosticRef.current) {
               void inspectProxyFailure(
                 failedProxyUrl,
                 selectedStream?.link,
-                false,
+                true,
               );
             }
-            setUseRawUrlFallback(true);
-          } else {
-            const diagUrl =
-              lastProxyErrorUrlRef.current ||
-              (data.url && data.url.includes('/api/stream-proxy')
-                ? data.url
-                : resolvedVideoUrl);
-            const failedLink = selectedStream?.link;
-            const switched = switchToNextStream();
-            if (!switched) {
-              setPlaybackError(
-                lastProxyDiagnosticRef.current ||
-                  `HLS Playback Error: ${data.details || 'Stream unreachable'}`,
-              );
-              setIsBuffering(false);
-              if (diagUrl && !lastProxyDiagnosticRef.current) {
-                void inspectProxyFailure(diagUrl, failedLink, true);
-              }
+          }
+          setUseRawUrlFallback(true);
+        } else {
+          const diagUrl =
+            lastProxyErrorUrlRef.current ||
+            (data.url && data.url.includes('/api/stream-proxy')
+              ? data.url
+              : resolvedVideoUrl);
+          const failedLink = selectedStream?.link;
+          const switched = switchToNextStream();
+          if (!switched) {
+            setPlaybackError(
+              lastProxyDiagnosticRef.current ||
+                `HLS Playback Error: ${data.details || 'Stream unreachable'}`,
+            );
+            setIsBuffering(false);
+            if (diagUrl && !lastProxyDiagnosticRef.current) {
+              void inspectProxyFailure(diagUrl, failedLink, true);
             }
           }
         }
@@ -1711,21 +1839,32 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
         )
       : 0;
 
-  // Absolute proxy URL for external players (VLC, MX Player, Outplayer, etc.)
+  // Absolute URL for external players (VLC, MX Player, Outplayer, etc.).
+  // When the proxy server IP is blocked (HTTP 403 Cloudflare / HTTP 426 CDN), route external players to the raw URL
+  // so the user's device IP handles playback instead of re-hitting the blocked serverless IP.
   const absoluteDirectStreamUrl = useMemo(() => {
     if (!selectedStream?.link) return '';
     const originBase = isRemoteTranscodeHost
       ? remoteBackendBase || window.location.origin
       : window.location.origin;
     if (selectedStream.link.startsWith('http')) {
+      const proxyBlocked =
+        lastProxyBlockedReasonRef.current === 'cloudflare-challenge' ||
+        lastProxyBlockedReasonRef.current === 'upstream-block';
       const hasCustomHeaders = Boolean(encodedStreamHeaders);
-      if (!hasCustomHeaders) return selectedStream.link;
+      if (!hasCustomHeaders || proxyBlocked) return selectedStream.link;
       return `${originBase}/api/stream-proxy?url=${encodeURIComponent(
         selectedStream.link,
       )}&headers=${encodeURIComponent(encodedStreamHeaders)}`;
     }
     return `${originBase}${selectedStream.link}`;
-  }, [selectedStream?.link, encodedStreamHeaders, remoteBackendBase]);
+  }, [
+    selectedStream?.link,
+    encodedStreamHeaders,
+    remoteBackendBase,
+    isRemoteTranscodeHost,
+    playbackError,
+  ]);
 
   return (
     <div
@@ -1849,9 +1988,13 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
             }
           }
         }}
-        onError={() => {
+        onError={e => {
           const isWebpageCandidate = isLikelyWebpageUrl(selectedStream?.link || '');
           const tried = triedDecoderStagesRef.current;
+          const mediaErrCode = e.currentTarget.error?.code;
+          const isMkvContainer =
+            selectedStream?.type?.toLowerCase() === 'mkv' ||
+            (selectedStream?.link || '').toLowerCase().includes('.mkv');
 
           if (resolvedVideoUrl.includes('/api/stream-proxy')) {
             lastProxyErrorUrlRef.current = resolvedVideoUrl;
@@ -1926,7 +2069,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
                 void inspectProxyFailure(
                   lastProxyErrorUrlRef.current,
                   selectedStream?.link,
-                  false,
+                  true,
                 );
               }
               setUseRawUrlFallback(true);
@@ -1939,11 +2082,17 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
             lastProxyErrorUrlRef.current || resolvedVideoUrl;
           const switched = switchToNextStream();
           if (!switched) {
+            const codecOrContainerUnsupported =
+              isMkvContainer &&
+              transcodeAvailable === false &&
+              (mediaErrCode === 3 || mediaErrCode === 4);
             setPlaybackError(
               isWebpageCandidate
                 ? 'This server links to an HTML download/instruction page instead of a direct video stream. Switch server or open externally.'
                 : lastProxyDiagnosticRef.current ||
-                    'Stream failed to load or format is unsupported. Try switching server or opening in an external player.',
+                    (codecOrContainerUnsupported
+                      ? 'This .mkv video or its audio/video codec (e.g., HEVC/AC3/EAC3) is not supported natively in this browser and server-side FFmpeg transcoding is unavailable on Netlify Functions. Try an HLS/MP4 server, configure a self-hosted FFmpeg backend in Settings, or open in Vega Android / External Player.'
+                      : 'Stream failed to load or format is unsupported. Try switching server or opening in an external player.'),
             );
             setIsBuffering(false);
             if (diagUrl && !lastProxyDiagnosticRef.current) {
@@ -3172,7 +3321,15 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
                           ? `&headers=${encodeURIComponent(encodedStreamHeaders)}`
                           : ''
                       }&download=1`}
-                      download={`${routeParams.primaryTitle || 'video'}.mkv`}
+                      download={`${routeParams.primaryTitle || 'video'}.${
+                        selectedStream.type?.toLowerCase() === 'mp4' ||
+                        selectedStream.link.toLowerCase().includes('.mp4')
+                          ? 'mp4'
+                          : selectedStream.type?.toLowerCase() === 'webm' ||
+                              selectedStream.link.toLowerCase().includes('.webm')
+                            ? 'webm'
+                            : 'mkv'
+                      }`}
                       className="p-3 rounded-2xl bg-[#222222] hover:bg-[#2e2e2e] border border-[#333333] flex items-center gap-3 text-white">
                       <Download size={18} style={{color: colors.primary}} />
                       <div>

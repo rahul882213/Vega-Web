@@ -50,7 +50,7 @@ import {
 } from '../lib/storage';
 import {EpisodeLink, Stream} from '../lib/providers/types';
 import {QualityOption} from '../components/PlayerSourceMenu';
-import {proxyFetch} from '../lib/sandbox/sandboxRuntime';
+import {getCookiesForUrl, proxyFetch} from '../lib/sandbox/sandboxRuntime';
 
 interface AudioTrackItem {
   id: number;
@@ -260,6 +260,8 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
   );
   const [useRawUrlFallback, setUseRawUrlFallback] = useState(false);
   const triedDecoderStagesRef = useRef<Set<string>>(new Set());
+  const lastProxyErrorUrlRef = useRef<string>('');
+  const lastProxyDiagnosticRef = useRef<string>('');
   const [probedAudioTracks, setProbedAudioTracks] = useState<AudioTrackItem[]>([]);
   const [probedSubTracks, setProbedSubTracks] = useState<SubtitleTrackItem[]>([]);
   const [probedResolution, setProbedResolution] = useState<string>('');
@@ -331,15 +333,47 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     }, durationMs);
   }, []);
 
+  const cookieAuthor =
+    routeParams.sourceAuthor || provider.source?.author || 'default';
+
+  const effectiveStreamHeaders = useMemo(() => {
+    const merged: Record<string, string> = {};
+    if (selectedStream?.headers && typeof selectedStream.headers === 'object') {
+      for (const [k, v] of Object.entries(selectedStream.headers)) {
+        if (v !== undefined && v !== null && String(v).trim() !== '') {
+          merged[k] = String(v);
+        }
+      }
+    }
+    const rawLink = selectedStream?.link?.trim() || '';
+    const hasCookieHeader = Object.keys(merged).some(
+      k => k.toLowerCase() === 'cookie',
+    );
+    if (
+      !hasCookieHeader &&
+      rawLink &&
+      !rawLink.startsWith('blob:') &&
+      !rawLink.startsWith('/')
+    ) {
+      const jarCookies = getCookiesForUrl(cookieAuthor, rawLink);
+      if (jarCookies) {
+        merged.Cookie = jarCookies;
+      }
+    }
+    return merged;
+  }, [selectedStream?.headers, selectedStream?.link, cookieAuthor]);
+
   const encodedStreamHeaders = useMemo(() => {
-    const hasCustomHeaders =
-      selectedStream?.headers &&
-      typeof selectedStream.headers === 'object' &&
-      Object.keys(selectedStream.headers).length > 0;
-    return hasCustomHeaders
-      ? window.btoa(JSON.stringify(selectedStream.headers))
-      : '';
-  }, [selectedStream?.headers]);
+    if (Object.keys(effectiveStreamHeaders).length === 0) {
+      return '';
+    }
+    const json = JSON.stringify(effectiveStreamHeaders);
+    try {
+      return window.btoa(unescape(encodeURIComponent(json)));
+    } catch {
+      return window.btoa(json);
+    }
+  }, [effectiveStreamHeaders]);
 
   const isHlsStream = useMemo(() => {
     const rawLink = selectedStream?.link?.toLowerCase() || '';
@@ -441,6 +475,8 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
   useEffect(() => {
     const rawLink = selectedStream?.link?.trim() || '';
     triedDecoderStagesRef.current = new Set();
+    lastProxyErrorUrlRef.current = '';
+    lastProxyDiagnosticRef.current = '';
     setPlaybackError(null);
     setRawVideoTime(0);
     setRawVideoDuration(0);
@@ -721,6 +757,61 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
       ? remoteBackendBase
       : apiBaseUrl || '';
 
+  const inspectProxyFailure = useCallback(
+    async (
+      targetDiagnosticUrl: string,
+      expectedStreamLink?: string,
+      updateStateOnComplete = true,
+    ): Promise<string | null> => {
+      if (!targetDiagnosticUrl || targetDiagnosticUrl.startsWith('blob:')) {
+        return null;
+      }
+      try {
+        const res = await fetch(targetDiagnosticUrl, {
+          headers: {Range: 'bytes=0-1'},
+        });
+        if (res.status < 400) return null;
+        const blockedReason = (
+          res.headers.get('X-Proxy-Blocked-Reason') || ''
+        ).toLowerCase();
+        const rawText = (await res.text().catch(() => '')).trim();
+        const detail = rawText.slice(0, 180);
+        let formatted: string;
+        if (
+          blockedReason === 'cloudflare-challenge' ||
+          detail.includes('<title>Just a moment...</title>') ||
+          detail.includes('Cloudflare verification challenge') ||
+          detail.includes('cf-browser-verification')
+        ) {
+          formatted = `Cloudflare verification challenge (HTTP ${res.status}) blocked the proxy server IP. Try switching server or opening in Vega Android / external player.`;
+        } else if (res.status === 426) {
+          formatted = `Upstream CDN returned HTTP 426${detail ? ` (${detail})` : ''} via ${streamProxyBase || 'proxy backend'}. Try switching server or retry in a moment.`;
+        } else if (res.status === 415) {
+          formatted =
+            'Upstream returned an HTML webpage instead of a playable video stream. Try another server.';
+        } else {
+          formatted = `Stream failed with HTTP ${res.status}${detail ? `: ${detail}` : ''}`;
+        }
+        lastProxyDiagnosticRef.current = formatted;
+        if (updateStateOnComplete) {
+          setPlaybackError(prev => {
+            if (
+              !prev ||
+              (expectedStreamLink && selectedStream?.link !== expectedStreamLink)
+            ) {
+              return prev;
+            }
+            return formatted;
+          });
+        }
+        return formatted;
+      } catch {
+        return null;
+      }
+    },
+    [selectedStream?.link, streamProxyBase],
+  );
+
   // Build resolved playback URL
   const resolvedVideoUrl = useMemo(() => {
     const rawLink = selectedStream?.link?.trim() || '';
@@ -729,19 +820,8 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
       return rawLink;
     }
 
-    // Only use raw URL fallback when stream does NOT require custom Referer/Origin headers
-    if (useRawUrlFallback && !encodedStreamHeaders) {
-      return rawLink;
-    }
-
-    // On serverless/static hosts (transcodeAvailable !== true), stream plain MP4/MKV containers directly from CDN ONLY when no custom headers are required and not HLS/DASH
-    if (
-      transcodeAvailable !== true &&
-      !isHlsStream &&
-      !isDashStream &&
-      !encodedStreamHeaders &&
-      useRawUrlFallback
-    ) {
+    // Direct user-browser IP fallback (used only after /api/stream-proxy fails)
+    if (useRawUrlFallback) {
       return rawLink;
     }
 
@@ -804,6 +884,12 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     const video = videoRef.current;
     if (!video || !resolvedVideoUrl) return;
 
+    if (!isCorsSafeVideoSource) {
+      video.setAttribute('referrerpolicy', 'no-referrer');
+    } else {
+      video.removeAttribute('referrerpolicy');
+    }
+
     if (hlsRef.current) {
       hlsRef.current.destroy();
       hlsRef.current = null;
@@ -844,6 +930,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
 
       player.addRequestInterceptor(async request => {
         if (
+          useRawUrlFallback ||
           !request.url ||
           request.url.startsWith('blob:') ||
           request.url.includes('/api/stream-proxy')
@@ -910,13 +997,41 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
       player.on(dashjs.MediaPlayer.events.ERROR, (ev: any) => {
         const msg =
           ev?.error?.message || ev?.error || 'DASH manifest/segment error';
-        if (!useRemoteProxyFallback) {
+        const tried = triedDecoderStagesRef.current;
+        if (resolvedVideoUrl.includes('/api/stream-proxy')) {
+          lastProxyErrorUrlRef.current = resolvedVideoUrl;
+        }
+        if (
+          !useRemoteProxyFallback &&
+          Boolean(remoteBackendBase) &&
+          streamProxyBase !== remoteBackendBase &&
+          !tried.has('remote')
+        ) {
+          tried.add('remote');
           setUseRemoteProxyFallback(true);
+        } else if (!useRawUrlFallback && !isLocalBlob && !tried.has('raw')) {
+          tried.add('raw');
+          if (lastProxyErrorUrlRef.current) {
+            void inspectProxyFailure(
+              lastProxyErrorUrlRef.current,
+              selectedStream?.link,
+              false,
+            );
+          }
+          setUseRawUrlFallback(true);
         } else {
+          const diagUrl = lastProxyErrorUrlRef.current || resolvedVideoUrl;
+          const failedLink = selectedStream?.link;
           const switched = switchToNextStream();
           if (!switched) {
-            setPlaybackError(`DASH Playback Error: ${String(msg)}`);
+            setPlaybackError(
+              lastProxyDiagnosticRef.current ||
+                `DASH Playback Error: ${String(msg)}`,
+            );
             setIsBuffering(false);
+            if (diagUrl && !lastProxyDiagnosticRef.current) {
+              void inspectProxyFailure(diagUrl, failedLink, true);
+            }
           }
         }
       });
@@ -940,6 +1055,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
         nudgeOnVideoHole: true,
         xhrSetup: (xhr, reqUrl) => {
           if (
+            !useRawUrlFallback &&
             reqUrl &&
             !reqUrl.startsWith('blob:') &&
             !reqUrl.includes('/api/stream-proxy')
@@ -1028,17 +1144,54 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
 
       hls.on(Hls.Events.ERROR, (_event, data) => {
         if (data.fatal) {
+          const tried = triedDecoderStagesRef.current;
           if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
             hls.recoverMediaError();
-          } else if (!useRemoteProxyFallback) {
+          } else if (
+            !useRemoteProxyFallback &&
+            Boolean(remoteBackendBase) &&
+            streamProxyBase !== remoteBackendBase &&
+            !tried.has('remote')
+          ) {
+            tried.add('remote');
+            if (resolvedVideoUrl.includes('/api/stream-proxy')) {
+              lastProxyErrorUrlRef.current = resolvedVideoUrl;
+            }
             setUseRemoteProxyFallback(true);
+          } else if (!useRawUrlFallback && !isLocalBlob && !tried.has('raw')) {
+            tried.add('raw');
+            const failedProxyUrl =
+              data.url && data.url.includes('/api/stream-proxy')
+                ? data.url
+                : resolvedVideoUrl.includes('/api/stream-proxy')
+                  ? resolvedVideoUrl
+                  : '';
+            if (failedProxyUrl) {
+              lastProxyErrorUrlRef.current = failedProxyUrl;
+              void inspectProxyFailure(
+                failedProxyUrl,
+                selectedStream?.link,
+                false,
+              );
+            }
+            setUseRawUrlFallback(true);
           } else {
+            const diagUrl =
+              lastProxyErrorUrlRef.current ||
+              (data.url && data.url.includes('/api/stream-proxy')
+                ? data.url
+                : resolvedVideoUrl);
+            const failedLink = selectedStream?.link;
             const switched = switchToNextStream();
             if (!switched) {
               setPlaybackError(
-                `HLS Playback Error: ${data.details || 'Stream unreachable'}`,
+                lastProxyDiagnosticRef.current ||
+                  `HLS Playback Error: ${data.details || 'Stream unreachable'}`,
               );
               setIsBuffering(false);
+              if (diagUrl && !lastProxyDiagnosticRef.current) {
+                void inspectProxyFailure(diagUrl, failedLink, true);
+              }
             }
           }
         }
@@ -1173,7 +1326,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
             try {
               const proxiedSub = await proxyFetch('subtitle', track.uri, {
                 method: 'GET',
-                headers: selectedStream?.headers,
+                headers: effectiveStreamHeaders,
               });
               if (
                 proxiedSub.status >= 200 &&
@@ -1700,11 +1853,16 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
           const isWebpageCandidate = isLikelyWebpageUrl(selectedStream?.link || '');
           const tried = triedDecoderStagesRef.current;
 
+          if (resolvedVideoUrl.includes('/api/stream-proxy')) {
+            lastProxyErrorUrlRef.current = resolvedVideoUrl;
+          }
+
           if (!isWebpageCandidate) {
             if (
               decoderMode === 'direct' &&
               !useRemoteProxyFallback &&
               Boolean(remoteBackendBase) &&
+              streamProxyBase !== remoteBackendBase &&
               !isLocalBlob &&
               !tried.has('remote')
             ) {
@@ -1744,57 +1902,52 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
               showToast('Switching to SW H.264 Decoder...');
               return;
             }
-            if (decoderMode !== 'direct' && !tried.has('direct-reset')) {
+            if (
+              decoderMode !== 'direct' &&
+              !tried.has('direct-reset')
+            ) {
               tried.add('direct-reset');
               setTranscodeRequestStart(0);
               setTranscodeOffset(0);
               setDecoderMode('direct');
-              setUseRemoteProxyFallback(true);
+              if (Boolean(remoteBackendBase) && streamProxyBase !== remoteBackendBase) {
+                setUseRemoteProxyFallback(true);
+              }
               showToast('Switching to Direct Stream...');
               return;
             }
             if (
               !useRawUrlFallback &&
-              !encodedStreamHeaders &&
               !isLocalBlob &&
               !tried.has('raw')
             ) {
               tried.add('raw');
+              if (lastProxyErrorUrlRef.current) {
+                void inspectProxyFailure(
+                  lastProxyErrorUrlRef.current,
+                  selectedStream?.link,
+                  false,
+                );
+              }
               setUseRawUrlFallback(true);
               return;
             }
           }
 
+          const failedStreamLink = selectedStream?.link;
+          const diagUrl =
+            lastProxyErrorUrlRef.current || resolvedVideoUrl;
           const switched = switchToNextStream();
           if (!switched) {
-            const failedStreamLink = selectedStream?.link;
-            const failedResolvedUrl = resolvedVideoUrl;
             setPlaybackError(
               isWebpageCandidate
                 ? 'This server links to an HTML download/instruction page instead of a direct video stream. Switch server or open externally.'
-                : 'Stream failed to load or format is unsupported. Try switching server or opening in an external player.',
+                : lastProxyDiagnosticRef.current ||
+                    'Stream failed to load or format is unsupported. Try switching server or opening in an external player.',
             );
             setIsBuffering(false);
-            if (failedResolvedUrl && !failedResolvedUrl.startsWith('blob:')) {
-              fetch(failedResolvedUrl, {headers: {Range: 'bytes=0-1'}})
-                .then(async res => {
-                  if (res.status >= 400) {
-                    const detail = (await res.text().catch(() => '')).slice(0, 140);
-                    setPlaybackError(prev => {
-                      if (!prev || selectedStream?.link !== failedStreamLink) {
-                        return prev;
-                      }
-                      if (res.status === 426) {
-                        return `Upstream CDN returned HTTP 426${detail ? ` (${detail})` : ''} via ${streamProxyBase || 'backend'}. Try switching server or retry in a moment.`;
-                      }
-                      if (res.status === 415) {
-                        return 'Upstream returned an HTML webpage instead of a playable video stream. Try another server.';
-                      }
-                      return `Stream failed with HTTP ${res.status}${detail ? `: ${detail}` : ''}`;
-                    });
-                  }
-                })
-                .catch(() => {});
+            if (diagUrl && !lastProxyDiagnosticRef.current) {
+              void inspectProxyFailure(diagUrl, failedStreamLink, true);
             }
           }
         }}>

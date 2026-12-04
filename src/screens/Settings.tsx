@@ -24,6 +24,7 @@ import useContentStore from '../lib/zustand/contentStore';
 import useWatchListStore from '../lib/zustand/watchListStore';
 import useContinueWatchingStore from '../lib/zustand/continueWatchingStore';
 import {
+  cacheStorage,
   cacheStorageService,
   clearAllMMKVStorage,
   mainStorage,
@@ -31,6 +32,7 @@ import {
   settingsStorage,
   getEffectiveApiBaseUrl,
   getDefaultRemoteBackendUrl,
+  isDisallowedRemoteBackendHost,
   isStaticOrGitHubPagesHost,
   normalizeRemoteBackendUrl,
 } from '../lib/storage';
@@ -50,16 +52,106 @@ export const Settings: React.FC = () => {
   const [githubToken, setGithubToken] = useState('');
   const [githubPushing, setGithubPushing] = useState(false);
   const [pushedRepoUrl, setPushedRepoUrl] = useState<string | null>(null);
+  const [pushedCommitInfo, setPushedCommitInfo] = useState<{
+    commitSha: string;
+    commitUrl: string;
+    noNewMainChanges?: boolean;
+  } | null>(null);
 
   const [remoteBackendUrl, setRemoteBackendUrlState] = useState(() =>
     settingsStorage.getRemoteBackendUrl(),
   );
   const [testingBackend, setTestingBackend] = useState(false);
 
+  const clearCachedBaseUrls = async () => {
+    try {
+      const keys = await cacheStorage.getKeys();
+      for (const k of keys) {
+        if (k.startsWith('CacheBaseUrl:')) {
+          cacheStorage.delete(k);
+        }
+      }
+    } catch {
+      // Ignore cache cleanup errors
+    }
+  };
+
+  const getDisallowedUrlReason = (rawInput: string): string | null => {
+    if (!rawInput) return null;
+    try {
+      const parsed = new URL(rawInput);
+      if (isDisallowedRemoteBackendHost(parsed.hostname)) {
+        return `Obsolete or static-site host (${parsed.hostname}) cannot be used as a Vega backend. Leave blank on Netlify or use https://vegawebs.netlify.app.`;
+      }
+    } catch {
+      // Fall through to standard URL validation
+    }
+    return null;
+  };
+
+  const readApiResponseSafely = async <T = any>(
+    res: Response,
+  ): Promise<{
+    status: number;
+    ok: boolean;
+    contentType: string;
+    isHtml: boolean;
+    htmlTitle: string;
+    rawText: string;
+    data: T | null;
+  }> => {
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    const rawText = await res.text().catch(() => '');
+    const trimmed = rawText.trim();
+    const isHtml =
+      contentType.includes('text/html') ||
+      /^\s*<(?:!doctype\s+html|html)\b/i.test(trimmed);
+    const titleMatch = isHtml
+      ? /<title[^>]*>([^<]+)<\/title>/i.exec(rawText)
+      : null;
+    const htmlTitle = titleMatch ? titleMatch[1].trim() : '';
+
+    let data: T | null = null;
+    if (
+      !isHtml &&
+      trimmed &&
+      (contentType.includes('application/json') ||
+        contentType.includes('+json') ||
+        trimmed.startsWith('{') ||
+        trimmed.startsWith('['))
+    ) {
+      try {
+        data = JSON.parse(trimmed) as T;
+      } catch {
+        data = null;
+      }
+    }
+
+    return {
+      status: res.status,
+      ok: res.ok,
+      contentType,
+      isHtml,
+      htmlTitle,
+      rawText,
+      data,
+    };
+  };
+
   const handleTestBackend = async () => {
     if (testingBackend) return;
     setTestingBackend(true);
     const rawTrimmed = remoteBackendUrl.trim();
+    const disallowedReason = getDisallowedUrlReason(rawTrimmed);
+    if (disallowedReason) {
+      setTestingBackend(false);
+      showAppDialog({
+        title: 'Unsupported Backend URL',
+        message: disallowedReason,
+        variant: 'warning',
+      });
+      return;
+    }
     const allowLocal = !isStaticOrGitHubPagesHost();
     if (rawTrimmed && !normalizeRemoteBackendUrl(rawTrimmed, allowLocal)) {
       setTestingBackend(false);
@@ -98,11 +190,18 @@ export const Settings: React.FC = () => {
         signal: controller.signal,
       });
       const elapsed = Math.round(performance.now() - started);
-      if (!res.ok) {
+      const parsedHealth = await readApiResponseSafely<{
+        runtime?: string;
+        ffmpegAvailable?: boolean;
+        error?: string;
+      }>(res);
+      if (!parsedHealth.ok) {
         const detail =
-          res.status === 503
+          parsedHealth.status === 503
             ? 'Remote backend service is temporarily unavailable (HTTP 503).'
-            : `Backend returned HTTP ${res.status}.`;
+            : parsedHealth.isHtml
+              ? `Backend returned HTML (${parsedHealth.htmlTitle || `HTTP ${parsedHealth.status}`}) instead of JSON.`
+              : parsedHealth.data?.error || `Backend returned HTTP ${parsedHealth.status}.`;
         showAppDialog({
           title: 'Backend Unavailable',
           message: detail,
@@ -110,6 +209,15 @@ export const Settings: React.FC = () => {
         });
         return;
       }
+      if (parsedHealth.isHtml || !parsedHealth.data) {
+        showAppDialog({
+          title: 'Backend Health Invalid',
+          message: `${healthUrl} returned ${parsedHealth.isHtml ? 'HTML' : 'non-JSON'} instead of backend JSON.`,
+          variant: 'warning',
+        });
+        return;
+      }
+      const healthData = parsedHealth.data;
 
       const proxyCheckRes = await fetch(proxyCheckUrl, {
         method: 'POST',
@@ -134,9 +242,11 @@ export const Settings: React.FC = () => {
       }
 
       resetRemoteBackendDiagnosticState();
+      const runtimeLabel = healthData?.runtime || 'server';
+      const ffmpegLabel = healthData?.ffmpegAvailable ? 'FFmpeg ready' : 'Direct/HLS/DASH mode';
       showAppDialog({
         title: 'Backend Healthy',
-        message: `${baseTarget || 'Same-origin /api'} passed /api/health (HTTP ${res.status}) and POST /api/proxy verification in ${elapsed}ms.`,
+        message: `${baseTarget || 'Same-origin /api'} passed /api/health (${runtimeLabel}, ${ffmpegLabel}) and POST /api/proxy in ${elapsed}ms.`,
         variant: 'success',
       });
     } catch (err) {
@@ -161,42 +271,124 @@ export const Settings: React.FC = () => {
       showAppDialog({
         title: 'GitHub Token Required',
         message:
-          'Please paste a GitHub Personal Access Token (with "repo" scope) to create and push to https://github.com/rahul882213/Vega-Web.',
+          'Please paste a GitHub Personal Access Token (with "repo" and "workflow" scopes) to push updates to https://github.com/rahul882213/Vega-Web.',
         variant: 'warning',
       });
       return;
     }
 
     setGithubPushing(true);
+    setPushedRepoUrl(null);
+    setPushedCommitInfo(null);
     try {
       const apiPrefix = getEffectiveApiBaseUrl();
+      const pushEndpoint = isStaticOrGitHubPagesHost()
+        ? `${apiPrefix}/api/github/push`
+        : '/api/github/push';
       const validatedProdBackend = normalizeRemoteBackendUrl(
         remoteBackendUrl.trim() || settingsStorage.getRemoteBackendUrl(),
         false,
       );
-      const res = await fetch(`${apiPrefix}/api/github/push`, {
+      const res = await fetch(pushEndpoint, {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
           token: githubToken.trim(),
           owner: githubOwner.trim() || 'rahul882213',
           repoName: githubRepo.trim() || 'Vega-Web',
-          description:
-            'Vega Web — Exact web browser version of the Vega streaming application',
-          isPrivate: false,
           remoteBackendUrl: validatedProdBackend,
         }),
       });
-      const data = await res.json();
-      if (!res.ok || !data.success) {
-        throw new Error(data.error || 'Failed to push repository to GitHub');
+      const parsed = await readApiResponseSafely<{
+        success?: boolean;
+        needsReconnect?: boolean;
+        error?: string;
+        repoUrl?: string;
+        commitSha?: string;
+        commitUrl?: string;
+        noNewMainChanges?: boolean;
+        filesPushed?: number;
+        skippedWorkflowFiles?: string[];
+        pagesEnabled?: boolean;
+        pagesUrl?: string;
+        pagesError?: string;
+      }>(res);
+
+      if (parsed.isHtml) {
+        const htmlSummary = parsed.htmlTitle
+          ? ` (${parsed.htmlTitle})`
+          : '';
+        throw new Error(
+          `Server returned an HTML page instead of JSON (HTTP ${parsed.status}${htmlSummary}) from ${pushEndpoint}. This usually means a gateway/proxy error, a static host returned its HTML fallback, or your workspace session expired—reload the workspace preview and try again.`,
+        );
       }
-      setPushedRepoUrl(data.repoUrl);
+
+      const data = parsed.data;
+      if (parsed.status === 404 && !data?.needsReconnect) {
+        const msg404 =
+          data?.error ||
+          'GitHub source push is only available when running the Vega-Web Express workspace server.';
+        if (String(msg404).includes('API route not found')) {
+          throw new Error(
+            'GitHub source push requires running the Vega-Web workspace server (`npm run dev`), as static/serverless hosts do not contain the workspace source files.',
+          );
+        }
+        throw new Error(msg404);
+      }
+
+      if (!data) {
+        const snippet = parsed.rawText.trim().slice(0, 180);
+        throw new Error(
+          `Server returned non-JSON response (HTTP ${parsed.status}, ${parsed.contentType || 'unknown content type'})${snippet ? `: ${snippet}` : '.'}`,
+        );
+      }
+
+      if (!parsed.ok || !data.success) {
+        if (parsed.status === 429) {
+          throw new Error(
+            data.error ||
+              'GitHub API rate limit reached (HTTP 429). Please wait a few minutes and try again.',
+          );
+        }
+        if (data.needsReconnect || parsed.status === 401 || parsed.status === 403) {
+          showAppDialog({
+            title: 'Reconnect GitHub Token Required',
+            message:
+              data.error ||
+              'Your GitHub token is invalid or lacks permissions ("repo" + "workflow" scopes). Click "Get Token" in Settings to generate a new token and try again.',
+            variant: 'warning',
+          });
+          return;
+        }
+        throw new Error(
+          data.error || `Failed to push updates to GitHub (HTTP ${parsed.status})`,
+        );
+      }
+
+      if (!data.commitSha || !data.commitUrl) {
+        throw new Error(
+          'GitHub did not return a confirmed commit SHA. Please verify your repository and try again.',
+        );
+      }
+      setPushedRepoUrl(data.repoUrl || `https://github.com/${githubOwner.trim() || 'rahul882213'}/${githubRepo.trim() || 'Vega-Web'}`);
+      setPushedCommitInfo({
+        commitSha: data.commitSha,
+        commitUrl: data.commitUrl,
+        noNewMainChanges: Boolean(data.noNewMainChanges),
+      });
+      const mainSummary = data.noNewMainChanges
+        ? `main is already up to date at commit ${data.commitSha.slice(0, 7)} (${data.commitUrl}).`
+        : `Pushed ${data.filesPushed || ''} updated files to ${data.repoUrl} (main @ ${data.commitSha.slice(0, 7)}).`;
+      const workflowNote =
+        Array.isArray(data.skippedWorkflowFiles) &&
+        data.skippedWorkflowFiles.length > 0
+          ? ` Skipped ${data.skippedWorkflowFiles.join(', ')} (requires "workflow" token scope).`
+          : '';
       showAppDialog({
-        title: 'Pushed to GitHub!',
+        title: data.noNewMainChanges ? 'Repository Already Synced' : 'Pushed to GitHub!',
         message: data.pagesEnabled
-          ? `Pushed ${data.filesPushed || ''} files to ${data.repoUrl} and updated GitHub Pages at ${data.pagesUrl}`
-          : `Pushed to ${data.repoUrl}${data.pagesError ? ` (GitHub Pages warning: ${data.pagesError})` : ''}`,
+          ? `${mainSummary} GitHub Pages updated at ${data.pagesUrl}.${workflowNote}`
+          : `${mainSummary}${data.pagesError ? ` (GitHub Pages warning: ${data.pagesError})` : ''}${workflowNote}`,
         variant: 'success',
       });
     } catch (err) {
@@ -416,17 +608,17 @@ export const Settings: React.FC = () => {
                   <p
                     className="text-sm font-semibold"
                     style={{color: colors.onSurface}}>
-                    Create & Push to GitHub ({githubOwner}/{githubRepo})
+                    Push Updates to GitHub ({githubOwner}/{githubRepo})
                   </p>
                   <p
                     className="text-xs"
                     style={{color: colors.onSurfaceVariant}}>
-                    Creates a new repository on github.com/{githubOwner} and pushes the complete Vega Web source code
+                    Pushes modified workspace files directly to existing branch main on github.com/{githubOwner}/{githubRepo} without deleting existing files (requires repo + workflow scopes)
                   </p>
                 </div>
               </div>
               <a
-                href="https://github.com/settings/tokens/new?description=Vega-Web&scopes=repo"
+                href="https://github.com/settings/tokens/new?description=Vega-Web&scopes=repo,workflow"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="px-3 py-1.5 rounded-full text-xs font-semibold flex items-center gap-1 shrink-0"
@@ -495,15 +687,15 @@ export const Settings: React.FC = () => {
                 ) : (
                   <>
                     <GitBranch size={14} />
-                    <span>Create & Push Repo</span>
+                    <span>Push to main</span>
                   </>
                 )}
               </button>
             </div>
 
-            {pushedRepoUrl && (
+            {pushedRepoUrl && pushedCommitInfo && (
               <div
-                className="p-3 rounded-xl border flex items-center justify-between gap-2"
+                className="p-3 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-2"
                 style={{
                   backgroundColor: colors.secondaryContainer,
                   borderColor: colors.primary,
@@ -511,26 +703,41 @@ export const Settings: React.FC = () => {
                 <div className="flex items-center gap-2 min-w-0">
                   <Check
                     size={16}
+                    className="shrink-0"
                     style={{color: colors.onSecondaryContainer}}
                   />
                   <span
                     className="text-xs font-semibold truncate"
                     style={{color: colors.onSecondaryContainer}}>
-                    Repository pushed: {pushedRepoUrl}
+                    {pushedCommitInfo.noNewMainChanges ? 'Synced' : 'Committed'} on main ({pushedCommitInfo.commitSha.slice(0, 7)}): {pushedCommitInfo.commitSha}
                   </span>
                 </div>
-                <a
-                  href={pushedRepoUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="px-3 py-1 rounded-full text-xs font-bold flex items-center gap-1 shrink-0"
-                  style={{
-                    backgroundColor: colors.primary,
-                    color: colors.onPrimary,
-                  }}>
-                  <span>Open Repo</span>
-                  <ExternalLink size={12} />
-                </a>
+                <div className="flex items-center gap-2 shrink-0">
+                  <a
+                    href={pushedCommitInfo.commitUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-3 py-1 rounded-full text-xs font-bold flex items-center gap-1"
+                    style={{
+                      backgroundColor: colors.primary,
+                      color: colors.onPrimary,
+                    }}>
+                    <span>View Commit</span>
+                    <ExternalLink size={12} />
+                  </a>
+                  <a
+                    href={pushedRepoUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-3 py-1 rounded-full text-xs font-bold flex items-center gap-1"
+                    style={{
+                      backgroundColor: colors.surfaceContainerHigh,
+                      color: colors.onSurface,
+                    }}>
+                    <span>Open Repo</span>
+                    <ExternalLink size={12} />
+                  </a>
+                </div>
               </div>
             )}
           </div>
@@ -561,7 +768,11 @@ export const Settings: React.FC = () => {
                   <p
                     className="text-xs"
                     style={{color: colors.onSurfaceVariant}}>
-                    Optional override for external static hosts (Netlify uses same-origin /api automatically)
+                    {isStaticOrGitHubPagesHost()
+                      ? `Active static-host relay: ${getEffectiveApiBaseUrl() || 'https://vegawebs.netlify.app'}`
+                      : getEffectiveApiBaseUrl()
+                        ? `Custom override active: ${getEffectiveApiBaseUrl()}`
+                        : `Active backend: Same-origin /api (${typeof window !== 'undefined' ? window.location.origin : ''})`}
                   </p>
                 </div>
               </div>
@@ -572,7 +783,11 @@ export const Settings: React.FC = () => {
                 type="text"
                 value={remoteBackendUrl}
                 onChange={e => setRemoteBackendUrlState(e.target.value)}
-                placeholder="https://vegawebs.netlify.app"
+                placeholder={
+                  isStaticOrGitHubPagesHost()
+                    ? 'https://vegawebs.netlify.app'
+                    : 'Leave blank for same-origin /api (Netlify)'
+                }
                 className="flex-1 h-9 px-3 rounded-xl border text-xs outline-none"
                 style={{
                   backgroundColor: colors.surfaceContainerHigh,
@@ -582,34 +797,47 @@ export const Settings: React.FC = () => {
               />
               <div className="flex items-center gap-2">
                 <button
-                  onClick={() => {
+                  onClick={async () => {
                     const rawInput = remoteBackendUrl.trim();
+                    const disallowedReason = getDisallowedUrlReason(rawInput);
+                    if (disallowedReason) {
+                      showAppDialog({
+                        title: 'Unsupported Backend URL',
+                        message: disallowedReason,
+                        variant: 'warning',
+                      });
+                      return;
+                    }
                     const allowLocal = !isStaticOrGitHubPagesHost();
-                    if (
-                      rawInput &&
-                      !normalizeRemoteBackendUrl(rawInput, allowLocal)
-                    ) {
+                    const normalizedInput = normalizeRemoteBackendUrl(
+                      rawInput,
+                      allowLocal,
+                    );
+                    if (rawInput && !normalizedInput) {
                       showAppDialog({
                         title: 'Invalid Backend URL',
                         message: allowLocal
-                          ? 'Please enter a full http:// or https:// URL (e.g. https://vegawebs.netlify.app).'
+                          ? 'Please enter a full http:// or https:// URL (e.g. https://vegawebs.netlify.app) or leave blank for same-origin /api.'
                           : 'Please enter a full public https:// URL (localhost is not allowed on static hosts).',
                         variant: 'warning',
                       });
                       return;
                     }
-                    const nextTarget =
-                      normalizeRemoteBackendUrl(rawInput, allowLocal) ||
-                      getDefaultRemoteBackendUrl();
-                    settingsStorage.setRemoteBackendUrl(nextTarget);
+
+                    if (!rawInput) {
+                      settingsStorage.clearRemoteBackendUrl();
+                    } else {
+                      settingsStorage.setRemoteBackendUrl(normalizedInput);
+                    }
+                    await clearCachedBaseUrls();
                     resetRemoteBackendDiagnosticState();
                     const updated = settingsStorage.getRemoteBackendUrl();
                     setRemoteBackendUrlState(updated);
                     showAppDialog({
-                      title: updated ? 'Backend Saved' : 'Backend Cleared',
+                      title: updated ? 'Backend Saved' : 'Using Same-Origin /api',
                       message: updated
                         ? `Remote backend set to: ${updated}`
-                        : 'Remote backend URL cleared. Using same-origin /api endpoints.',
+                        : 'Using this site’s built-in /api Netlify/server backend automatically.',
                       variant: 'success',
                     });
                   }}
@@ -632,16 +860,17 @@ export const Settings: React.FC = () => {
                   <span>{testingBackend ? 'Testing...' : 'Test'}</span>
                 </button>
                 <button
-                  onClick={() => {
-                    const defaultUrl = getDefaultRemoteBackendUrl();
-                    settingsStorage.setRemoteBackendUrl(defaultUrl);
+                  onClick={async () => {
+                    settingsStorage.clearRemoteBackendUrl();
+                    await clearCachedBaseUrls();
                     resetRemoteBackendDiagnosticState();
+                    const defaultUrl = getDefaultRemoteBackendUrl();
                     setRemoteBackendUrlState(defaultUrl);
                     showAppDialog({
                       title: 'Reset to Default',
                       message: defaultUrl
                         ? `Reset remote backend to default: ${defaultUrl}`
-                        : 'Cleared custom remote backend URL.',
+                        : 'Cleared custom remote backend URL. Using same-origin /api endpoints automatically.',
                       variant: 'default',
                     });
                   }}

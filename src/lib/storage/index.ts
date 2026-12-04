@@ -21,6 +21,7 @@ export {
   PLAYBACK_SPEED_STEP,
   PLAYER_RESIZE_MODES,
   isStaticOrGitHubPagesHost,
+  isDisallowedRemoteBackendHost,
   getEffectiveApiBaseUrl,
   getDefaultRemoteBackendUrl,
   normalizeRemoteBackendUrl,

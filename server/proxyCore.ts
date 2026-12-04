@@ -437,7 +437,7 @@ export function buildCorsHeaders(
       String(requestedHeaders || '').trim() ||
       'Content-Type, Authorization, X-Requested-With, Accept, Range, Cache-Control, Pragma',
     'Access-Control-Expose-Headers':
-      'Content-Length, Content-Range, Accept-Ranges, Content-Type, X-Video-Duration, X-Video-Codec',
+      'Content-Length, Content-Range, Accept-Ranges, Content-Type, X-Video-Duration, X-Video-Codec, X-Proxy-Blocked-Reason',
     'Access-Control-Max-Age': '86400',
   };
 
@@ -606,6 +606,20 @@ export function computeCryptoDigest(
     .digest(encoding === 'base64' ? 'base64' : 'hex');
 }
 
+export function setHeaderCaseInsensitive(
+  headers: Record<string, string>,
+  key: string,
+  value: string,
+): void {
+  const lower = key.toLowerCase();
+  for (const existingKey of Object.keys(headers)) {
+    if (existingKey.toLowerCase() === lower) {
+      delete headers[existingKey];
+    }
+  }
+  headers[key] = value;
+}
+
 export function parseEncodedHeaders(
   encodedHeaders: string,
 ): Record<string, string> {
@@ -617,7 +631,7 @@ export function parseEncodedHeaders(
     if (parsed && typeof parsed === 'object') {
       for (const [k, v] of Object.entries(parsed)) {
         if (v !== undefined && v !== null && String(v).trim() !== '') {
-          customHeaders[k] = String(v);
+          setHeaderCaseInsensitive(customHeaders, k, String(v));
         }
       }
     }
@@ -899,7 +913,7 @@ export async function executeApiProxy(
         ) {
           continue;
         }
-        outgoingHeaders[k] = String(v);
+        setHeaderCaseInsensitive(outgoingHeaders, k, String(v));
       }
     }
   }
@@ -1810,7 +1824,16 @@ export async function openStreamWithBypass(
   } else {
     const h1Hit = await tryCandidate('h1', '');
     if (h1Hit) return h1Hit;
-    if (!lastResult || lastResult.status === 426 || lastResult.status === 428) {
+    const h1CfChallenge = String(lastResult?.headers?.['cf-mitigated'] || '')
+      .toLowerCase()
+      .includes('challenge');
+    if (
+      !h1CfChallenge &&
+      (!lastResult ||
+        lastResult.status === 403 ||
+        lastResult.status === 426 ||
+        lastResult.status === 428)
+    ) {
       const h2Hit = await tryCandidate('h2', '');
       if (h2Hit) return h2Hit;
     }
@@ -1891,16 +1914,24 @@ export async function prepareStreamProxyResponse(params: {
   const outgoingHeaders: Record<string, string> = {
     'User-Agent': DEFAULT_USER_AGENT,
     Accept: '*/*',
+    'Accept-Language': 'en-US,en;q=0.9',
   };
 
   for (const [k, v] of Object.entries(customHeaders)) {
     const lower = k.toLowerCase();
-    if (lower === 'host' || lower === 'connection') continue;
-    outgoingHeaders[k] = v;
+    if (
+      lower === 'host' ||
+      lower === 'connection' ||
+      lower === 'content-length' ||
+      lower === 'accept-encoding'
+    ) {
+      continue;
+    }
+    setHeaderCaseInsensitive(outgoingHeaders, k, v);
   }
 
   if (rangeHeader) {
-    outgoingHeaders['Range'] = rangeHeader;
+    setHeaderCaseInsensitive(outgoingHeaders, 'Range', rangeHeader);
   }
 
   const normalizedMethod = method === 'HEAD' ? 'HEAD' : 'GET';
@@ -1924,6 +1955,9 @@ export async function prepareStreamProxyResponse(params: {
   const contentType = String(
     upstream.headers['content-type'] || '',
   ).toLowerCase();
+  const cfMitigated = String(
+    upstream.headers['cf-mitigated'] || '',
+  ).toLowerCase();
 
   const lowerFinalPath = finalUrl.split('?')[0].toLowerCase();
   const lowerTargetPath = targetUrl.split('?')[0].toLowerCase();
@@ -1946,6 +1980,55 @@ export async function prepareStreamProxyResponse(params: {
     lowerTargetPath.endsWith('.srt') ||
     contentType.includes('subrip') ||
     contentType.includes('text/vtt');
+
+  if (
+    (upstream.status === 403 ||
+      upstream.status === 429 ||
+      upstream.status === 503) &&
+    (cfMitigated.includes('challenge') || contentType.includes('text/html'))
+  ) {
+    let isChallenge = cfMitigated.includes('challenge');
+    if (!isChallenge && normalizedMethod !== 'HEAD') {
+      const previewChunks: Buffer[] = [];
+      let totalBytes = 0;
+      try {
+        for await (const chunk of upstream.stream) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          previewChunks.push(buf);
+          totalBytes += buf.length;
+          if (totalBytes >= 4096) break;
+        }
+      } catch {
+        // Ignore preview read errors
+      }
+      const previewText = Buffer.concat(previewChunks)
+        .slice(0, 4096)
+        .toString('utf8');
+      isChallenge =
+        previewText.includes('<title>Just a moment...</title>') ||
+        previewText.includes('Attention Required! | Cloudflare') ||
+        previewText.includes('cf-browser-verification') ||
+        previewText.includes('challenges.cloudflare.com');
+    }
+    upstream.destroy();
+    if (isChallenge) {
+      return {
+        kind: 'buffered',
+        status: upstream.status,
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'X-Proxy-Blocked-Reason': 'cloudflare-challenge',
+        },
+        body: `Cloudflare verification challenge (HTTP ${upstream.status}) blocked the server proxy IP. Try direct browser playback, switch server, or open externally.`,
+      };
+    }
+    return {
+      kind: 'buffered',
+      status: upstream.status,
+      headers: {'Content-Type': 'text/plain; charset=utf-8'},
+      body: `Upstream returned HTTP ${upstream.status} (${contentType || 'HTML response'})`,
+    };
+  }
 
   if (
     upstream.status >= 200 &&

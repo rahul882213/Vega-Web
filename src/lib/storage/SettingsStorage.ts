@@ -116,6 +116,21 @@ export function isStaticOrGitHubPagesHost(): boolean {
   );
 }
 
+export function isDisallowedRemoteBackendHost(hostname: string): boolean {
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return (
+    host.endsWith('.onrender.com') ||
+    host.endsWith('.northflank.app') ||
+    host.endsWith('.northflank.run') ||
+    host.endsWith('.up.railway.app') ||
+    host === 'github.io' ||
+    host.endsWith('.github.io') ||
+    host.endsWith('.gitlab.io') ||
+    host.endsWith('.bitbucket.io') ||
+    host.endsWith('.surge.sh')
+  );
+}
+
 export function normalizeRemoteBackendUrl(
   raw: unknown,
   allowLocalhost = true,
@@ -138,6 +153,9 @@ export function normalizeRemoteBackendUrl(
 
     const isLocal = isLocalBackendHostname(host);
     if (isLocal && !allowLocalhost) {
+      return '';
+    }
+    if (isDisallowedRemoteBackendHost(host)) {
       return '';
     }
 
@@ -171,16 +189,6 @@ export class SettingsStorage {
         return;
       }
       try {
-        const host = new URL(normalized).hostname.toLowerCase();
-        if (
-          host.endsWith('.onrender.com') ||
-          host.endsWith('.northflank.app') ||
-          host.endsWith('.northflank.run') ||
-          host.endsWith('.up.railway.app')
-        ) {
-          mainStorage.delete(SettingsKeys.CUSTOM_REMOTE_BACKEND);
-          return;
-        }
         if (
           typeof window !== 'undefined' &&
           normalized.toLowerCase() === window.location.origin.toLowerCase()
@@ -577,6 +585,13 @@ export class SettingsStorage {
         !isStaticOrGitHubPagesHost(),
       );
       if (normalized) {
+        if (
+          typeof window !== 'undefined' &&
+          normalized.toLowerCase() === window.location.origin.toLowerCase()
+        ) {
+          mainStorage.delete(SettingsKeys.CUSTOM_REMOTE_BACKEND);
+          return '';
+        }
         return normalized;
       }
       mainStorage.delete(SettingsKeys.CUSTOM_REMOTE_BACKEND);
@@ -594,15 +609,29 @@ export class SettingsStorage {
       raw,
       !isStaticOrGitHubPagesHost(),
     );
+    if (
+      normalized &&
+      typeof window !== 'undefined' &&
+      normalized.toLowerCase() === window.location.origin.toLowerCase()
+    ) {
+      mainStorage.delete(SettingsKeys.CUSTOM_REMOTE_BACKEND);
+      return;
+    }
     if (normalized) {
       mainStorage.setString(SettingsKeys.CUSTOM_REMOTE_BACKEND, normalized);
     } else {
       mainStorage.delete(SettingsKeys.CUSTOM_REMOTE_BACKEND);
     }
   }
+
+  clearRemoteBackendUrl(): void {
+    mainStorage.delete(SettingsKeys.CUSTOM_REMOTE_BACKEND);
+  }
 }
 
 export const settingsStorage = new SettingsStorage();
+
+const DEFAULT_STATIC_HOST_BACKEND_URL = 'https://vegawebs.netlify.app';
 
 export function getDefaultRemoteBackendUrl(): string {
   const envUrl =
@@ -610,7 +639,21 @@ export function getDefaultRemoteBackendUrl(): string {
     (import.meta as any).env?.VITE_REMOTE_BACKEND_URL
       ? String((import.meta as any).env.VITE_REMOTE_BACKEND_URL).trim()
       : '';
-  return normalizeRemoteBackendUrl(envUrl, !isStaticOrGitHubPagesHost());
+  const normalizedEnv = normalizeRemoteBackendUrl(
+    envUrl,
+    !isStaticOrGitHubPagesHost(),
+  );
+  if (
+    normalizedEnv &&
+    typeof window !== 'undefined' &&
+    normalizedEnv.toLowerCase() === window.location.origin.toLowerCase()
+  ) {
+    return '';
+  }
+  if (normalizedEnv) {
+    return normalizedEnv;
+  }
+  return isStaticOrGitHubPagesHost() ? DEFAULT_STATIC_HOST_BACKEND_URL : '';
 }
 
 export function getEffectiveApiBaseUrl(): string {

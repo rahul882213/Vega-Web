@@ -1,11 +1,11 @@
 import 'dotenv/config';
+import crypto from 'crypto';
 import fs from 'fs';
 import {spawn, execFile, execFileSync} from 'child_process';
 import {promisify} from 'util';
 import express from 'express';
 import path from 'path';
 import {fileURLToPath} from 'url';
-import axios from 'axios';
 import {
   buildCorsHeaders,
   buildFfmpegHeadersArg,
@@ -682,131 +682,541 @@ async function startServer() {
   app.get('/api/stream-proxy', handleLocalStreamProxy);
   app.head('/api/stream-proxy', handleLocalStreamProxy);
 
-  // GitHub Repository Creation & Push Endpoint
+  // GitHub Existing Repository Push Endpoint (main + gh-pages)
+  const GITHUB_API_BASE = 'https://api.github.com';
+
+  interface GitHubApiResult<T = any> {
+    status: number;
+    ok: boolean;
+    headers: Headers;
+    data: T | null;
+    rawText: string;
+    contentType: string;
+    errorMessage: string;
+    isHtml: boolean;
+    isRateLimited: boolean;
+    rateLimitResetAt?: string;
+  }
+
+  async function githubApiRequest<T = any>(
+    endpointPath: string,
+    opts: {
+      method?: 'GET' | 'POST' | 'PUT' | 'PATCH';
+      token: string;
+      body?: unknown;
+      maxRedirects?: number;
+    },
+  ): Promise<GitHubApiResult<T>> {
+    const cleanAuthToken = String(opts.token || '').trim();
+    if (!cleanAuthToken || /[\r\n]/.test(cleanAuthToken)) {
+      return {
+        status: 400,
+        ok: false,
+        headers: new Headers(),
+        data: null,
+        rawText: '',
+        contentType: '',
+        errorMessage: 'Invalid GitHub token format.',
+        isHtml: false,
+        isRateLimited: false,
+      };
+    }
+
+    let currentUrl = endpointPath.startsWith('http')
+      ? endpointPath
+      : `${GITHUB_API_BASE}${endpointPath.startsWith('/') ? '' : '/'}${endpointPath}`;
+
+    let currentMethod: 'GET' | 'POST' | 'PUT' | 'PATCH' = opts.method || 'GET';
+    const maxRedirects = opts.maxRedirects ?? 3;
+
+    for (let hop = 0; hop <= maxRedirects; hop++) {
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(currentUrl);
+      } catch {
+        return {
+          status: 400,
+          ok: false,
+          headers: new Headers(),
+          data: null,
+          rawText: '',
+          contentType: '',
+          errorMessage: `Malformed GitHub API URL: ${currentUrl}`,
+          isHtml: false,
+          isRateLimited: false,
+        };
+      }
+
+      if (parsedUrl.origin !== GITHUB_API_BASE) {
+        return {
+          status: 502,
+          ok: false,
+          headers: new Headers(),
+          data: null,
+          rawText: '',
+          contentType: '',
+          errorMessage: `Blocked unexpected GitHub API host "${parsedUrl.origin}". Requests must stay on ${GITHUB_API_BASE}.`,
+          isHtml: false,
+          isRateLimited: false,
+        };
+      }
+
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${cleanAuthToken}`,
+        Accept: 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+        'User-Agent': 'Vega-Web-App',
+      };
+
+      let bodyStr: string | undefined;
+      if (opts.body !== undefined && currentMethod !== 'GET') {
+        headers['Content-Type'] = 'application/json';
+        bodyStr = JSON.stringify(opts.body);
+      }
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15000);
+      let res: Response;
+      try {
+        res = await fetch(parsedUrl.toString(), {
+          method: currentMethod,
+          headers,
+          body: bodyStr,
+          redirect: 'manual',
+          signal: controller.signal,
+        });
+      } catch (fetchErr: any) {
+        const isTimeout = fetchErr?.name === 'AbortError';
+        return {
+          status: isTimeout ? 504 : 502,
+          ok: false,
+          headers: new Headers(),
+          data: null,
+          rawText: '',
+          contentType: '',
+          errorMessage: isTimeout
+            ? `GitHub API request timed out after 15s (${parsedUrl.pathname}).`
+            : `GitHub API request failed (${parsedUrl.pathname}): ${fetchErr?.message || 'Network error'}`,
+          isHtml: false,
+          isRateLimited: false,
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+
+      if (
+        res.status === 301 ||
+        res.status === 302 ||
+        res.status === 303 ||
+        res.status === 307 ||
+        res.status === 308
+      ) {
+        const location = res.headers.get('location');
+        if (!location) {
+          return {
+            status: res.status,
+            ok: false,
+            headers: res.headers,
+            data: null,
+            rawText: '',
+            contentType: (res.headers.get('content-type') || '').toLowerCase(),
+            errorMessage: `GitHub API returned HTTP ${res.status} redirect without Location header.`,
+            isHtml: false,
+            isRateLimited: false,
+          };
+        }
+        const nextUrl = new URL(location, parsedUrl.toString());
+        if (nextUrl.origin !== GITHUB_API_BASE) {
+          return {
+            status: 401,
+            ok: false,
+            headers: res.headers,
+            data: null,
+            rawText: '',
+            contentType: (res.headers.get('content-type') || '').toLowerCase(),
+            errorMessage: `GitHub API redirected to ${nextUrl.origin}${nextUrl.pathname} instead of returning API JSON. Please reconnect GitHub or generate a new token.`,
+            isHtml: true,
+            isRateLimited: false,
+          };
+        }
+        if (hop >= maxRedirects) {
+          return {
+            status: 502,
+            ok: false,
+            headers: res.headers,
+            data: null,
+            rawText: '',
+            contentType: '',
+            errorMessage: 'GitHub API exceeded maximum redirects.',
+            isHtml: false,
+            isRateLimited: false,
+          };
+        }
+        currentUrl = nextUrl.toString();
+        if (res.status === 301 || res.status === 302 || res.status === 303) {
+          currentMethod = 'GET';
+        }
+        continue;
+      }
+
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
+      const rawText = await res.text().catch(() => '');
+      const trimmed = rawText.trim();
+      const isHtml =
+        contentType.includes('text/html') ||
+        /^\s*<(?:!doctype\s+html|html)\b/i.test(trimmed);
+
+      let parsedData: T | null = null;
+      if (
+        !isHtml &&
+        trimmed &&
+        (contentType.includes('application/json') ||
+          contentType.includes('+json') ||
+          trimmed.startsWith('{') ||
+          trimmed.startsWith('['))
+      ) {
+        try {
+          parsedData = JSON.parse(trimmed) as T;
+        } catch {
+          parsedData = null;
+        }
+      }
+
+      const remaining = res.headers.get('x-ratelimit-remaining');
+      const resetEpoch = Number(res.headers.get('x-ratelimit-reset') || 0);
+      const retryAfter = res.headers.get('retry-after');
+      const apiMsg =
+        parsedData && typeof (parsedData as any).message === 'string'
+          ? String((parsedData as any).message)
+          : '';
+      const isRateLimited =
+        res.status === 429 ||
+        (res.status === 403 &&
+          (remaining === '0' || /rate limit|secondary rate/i.test(apiMsg || rawText)));
+
+      let rateLimitResetAt: string | undefined;
+      if (resetEpoch > 0) {
+        rateLimitResetAt = new Date(resetEpoch * 1000).toISOString();
+      } else if (retryAfter) {
+        rateLimitResetAt = `retry after ${retryAfter}s`;
+      }
+
+      let errorMessage = '';
+      if (!res.ok) {
+        if (isHtml) {
+          const titleMatch = /<title[^>]*>([^<]+)<\/title>/i.exec(rawText);
+          const htmlTitle = titleMatch ? titleMatch[1].trim() : 'HTML error page';
+          errorMessage = `GitHub returned HTML instead of JSON (HTTP ${res.status}: ${htmlTitle}) at ${parsedUrl.pathname}.`;
+        } else if (isRateLimited) {
+          errorMessage = `GitHub API rate limit reached (HTTP ${res.status})${
+            apiMsg ? `: ${apiMsg}` : ''
+          }${rateLimitResetAt ? ` (resets at ${rateLimitResetAt})` : ''}.`;
+        } else if (apiMsg) {
+          const errorsDetail = Array.isArray((parsedData as any)?.errors)
+            ? (parsedData as any).errors
+                .map((e: any) => e?.message || e?.code || '')
+                .filter(Boolean)
+                .join('; ')
+            : '';
+          errorMessage = errorsDetail ? `${apiMsg} (${errorsDetail})` : apiMsg;
+        } else {
+          errorMessage =
+            trimmed.slice(0, 200) || `GitHub API HTTP ${res.status}`;
+        }
+      } else if (isHtml || (!parsedData && trimmed && res.status !== 204)) {
+        const titleMatch = /<title[^>]*>([^<]+)<\/title>/i.exec(rawText);
+        const htmlTitle = titleMatch ? titleMatch[1].trim() : 'Non-JSON response';
+        errorMessage = `GitHub API returned unexpected ${
+          isHtml ? 'HTML' : contentType || 'non-JSON'
+        } response (${htmlTitle}) instead of JSON at ${parsedUrl.pathname}.`;
+        return {
+          status: 502,
+          ok: false,
+          headers: res.headers,
+          data: null,
+          rawText,
+          contentType,
+          errorMessage,
+          isHtml,
+          isRateLimited,
+          rateLimitResetAt,
+        };
+      }
+
+      return {
+        status: res.status,
+        ok: res.ok,
+        headers: res.headers,
+        data: parsedData,
+        rawText,
+        contentType,
+        errorMessage,
+        isHtml,
+        isRateLimited,
+        rateLimitResetAt,
+      };
+    }
+
+    return {
+      status: 502,
+      ok: false,
+      headers: new Headers(),
+      data: null,
+      rawText: '',
+      contentType: '',
+      errorMessage: 'GitHub API redirect loop detected.',
+      isHtml: false,
+      isRateLimited: false,
+    };
+  }
+
+  async function mapWithConcurrency<T, R>(
+    items: T[],
+    limit: number,
+    worker: (item: T, index: number) => Promise<R>,
+  ): Promise<R[]> {
+    if (items.length === 0) return [];
+    const results: R[] = new Array(items.length);
+    let cursor = 0;
+    const workerCount = Math.min(Math.max(1, limit), items.length);
+    await Promise.all(
+      Array.from({length: workerCount}, async () => {
+        while (cursor < items.length) {
+          const idx = cursor++;
+          results[idx] = await worker(items[idx], idx);
+        }
+      }),
+    );
+    return results;
+  }
+
   app.post('/api/github/push', async (req, res) => {
     try {
       const {
         token,
         owner = 'rahul882213',
         repoName = 'Vega-Web',
-        description = 'Vega Web — Exact web browser version of the Vega streaming application',
-        isPrivate = false,
         commitMessage,
         remoteBackendUrl,
       } = req.body || {};
 
-      const cleanToken = String(token || process.env.GITHUB_TOKEN || '').trim();
+      const cleanToken = String(
+        token ||
+          process.env.GITHUB_TOKEN ||
+          process.env.git ||
+          process.env.GIT ||
+          '',
+      ).trim();
       if (!cleanToken) {
         res.status(400).json({
+          needsReconnect: true,
           error:
-            'GitHub Personal Access Token is required to create and push to your GitHub repository.',
+            'GitHub Personal Access Token is required. Please reconnect GitHub or generate a token with "repo" and "workflow" scopes.',
         });
         return;
       }
 
+      if (/[\r\n]/.test(cleanToken)) {
+        res.status(400).json({
+          needsReconnect: true,
+          error:
+            'GitHub Personal Access Token contains invalid whitespace/newlines. Please paste a clean token.',
+        });
+        return;
+      }
+
+      const targetOwner = String(owner || 'rahul882213').trim() || 'rahul882213';
       const sanitizedRepo =
         String(repoName || 'Vega-Web')
           .trim()
           .replace(/\s+/g, '-') || 'Vega-Web';
 
-      const ghHeaders = {
-        Authorization: `Bearer ${cleanToken}`,
-        Accept: 'application/vnd.github+json',
-        'User-Agent': 'Vega-Web-App',
-      };
+      if (
+        !/^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(targetOwner) ||
+        !/^[A-Za-z0-9._-]{1,100}$/.test(sanitizedRepo) ||
+        sanitizedRepo.includes('..')
+      ) {
+        res.status(400).json({
+          error: 'Invalid GitHub owner or repository name.',
+        });
+        return;
+      }
 
-      const userRes = await axios.get('https://api.github.com/user', {
-        headers: ghHeaders,
-        validateStatus: () => true,
+      // 1. Verify authenticated user and token scopes
+      const userRes = await githubApiRequest<{login?: string}>('/user', {
+        method: 'GET',
+        token: cleanToken,
       });
 
-      if (userRes.status !== 200) {
-        res.status(401).json({
-          error: `GitHub authentication failed (${userRes.status}): ${
-            userRes.data?.message || 'Invalid token'
-          }`,
+      if (!userRes.ok) {
+        const statusOut = userRes.isRateLimited
+          ? 429
+          : userRes.status === 401 || userRes.status === 403
+            ? userRes.status
+            : 502;
+        res.status(statusOut).json({
+          needsReconnect:
+            !userRes.isRateLimited &&
+            (userRes.status === 401 || userRes.status === 403),
+          error: `GitHub authentication failed (${userRes.status}): ${userRes.errorMessage}. Please reconnect GitHub or generate a new token.`,
         });
         return;
       }
 
-      const authedLogin: string = userRes.data?.login || owner;
-
-      const createRes = await axios.post(
-        'https://api.github.com/user/repos',
-        {
-          name: sanitizedRepo,
-          description,
-          private: Boolean(isPrivate),
-          auto_init: true,
-        },
-        {
-          headers: ghHeaders,
-          validateStatus: () => true,
-        },
+      const authedLogin: string = userRes.data?.login || targetOwner;
+      const rawOauthScopes = String(
+        userRes.headers.get('x-oauth-scopes') || '',
       );
+      const oauthScopes = rawOauthScopes
+        .split(',')
+        .map(s => s.trim().toLowerCase())
+        .filter(Boolean);
 
-      if (createRes.status !== 201 && createRes.status !== 422) {
-        res.status(400).json({
-          error: `Failed to create repository (${createRes.status}): ${
-            createRes.data?.message || 'Unknown error'
-          }`,
-        });
-        return;
-      }
+      // 2. Verify existing target repository (never create a new repository)
+      const repoApiPath = `/repos/${encodeURIComponent(targetOwner)}/${encodeURIComponent(sanitizedRepo)}`;
+      const repoRes = await githubApiRequest<{
+        full_name?: string;
+        private?: boolean;
+        permissions?: {
+          admin?: boolean;
+          maintain?: boolean;
+          push?: boolean;
+          pull?: boolean;
+        };
+      }>(repoApiPath, {
+        method: 'GET',
+        token: cleanToken,
+      });
 
-      let refRes = await axios.get(
-        `https://api.github.com/repos/${authedLogin}/${sanitizedRepo}/git/ref/heads/main`,
-        {
-          headers: ghHeaders,
-          validateStatus: () => true,
-        },
-      );
-
-      if (refRes.status !== 200) {
-        const readmePath = path.join(__dirname, 'README.md');
-        const readmeContent = fs.existsSync(readmePath)
-          ? fs.readFileSync(readmePath, 'utf8')
-          : `# ${sanitizedRepo}\n\n${description}\n`;
-
-        const initRes = await axios.put(
-          `https://api.github.com/repos/${authedLogin}/${sanitizedRepo}/contents/README.md`,
-          {
-            message: 'Initial commit: Initialize Vega Web repository',
-            content: Buffer.from(readmeContent, 'utf8').toString('base64'),
-            branch: 'main',
-          },
-          {
-            headers: ghHeaders,
-            validateStatus: () => true,
-          },
-        );
-
-        if (initRes.status !== 201 && initRes.status !== 200) {
-          res.status(400).json({
-            error: `Failed to initialize repository (${initRes.status}): ${
-              initRes.data?.message || 'Unknown error'
-            }`,
+      if (!repoRes.ok || !repoRes.data?.full_name) {
+        if (repoRes.isRateLimited) {
+          res.status(429).json({
+            error: repoRes.errorMessage,
           });
           return;
         }
-
-        refRes = await axios.get(
-          `https://api.github.com/repos/${authedLogin}/${sanitizedRepo}/git/ref/heads/main`,
-          {
-            headers: ghHeaders,
-            validateStatus: () => true,
-          },
-        );
-      }
-
-      const latestCommitSha = refRes.data?.object?.sha;
-      if (!latestCommitSha) {
-        res.status(500).json({
-          error: 'Could not resolve repository main branch SHA.',
+        const statusOut =
+          repoRes.status === 401 ||
+          repoRes.status === 403 ||
+          repoRes.status === 404
+            ? repoRes.status
+            : 502;
+        res.status(statusOut).json({
+          needsReconnect:
+            repoRes.status === 401 ||
+            repoRes.status === 403 ||
+            repoRes.status === 404,
+          error: `Could not access repository ${targetOwner}/${sanitizedRepo} (${repoRes.status}): ${repoRes.errorMessage}. Please verify the repository exists and reconnect GitHub with write permissions.`,
         });
         return;
       }
 
+      const repoPermissions = repoRes.data?.permissions;
+      if (repoPermissions && repoPermissions.push === false) {
+        res.status(403).json({
+          needsReconnect: true,
+          error: `Your GitHub account (${authedLogin}) only has read access to ${targetOwner}/${sanitizedRepo}. Please reconnect GitHub with write/push permissions.`,
+        });
+        return;
+      }
+
+      if (
+        oauthScopes.length > 0 &&
+        !oauthScopes.includes('repo') &&
+        !(repoRes.data?.private === false && oauthScopes.includes('public_repo'))
+      ) {
+        res.status(403).json({
+          needsReconnect: true,
+          error: `Your GitHub token (${rawOauthScopes}) lacks repository write permissions ("repo" scope). Please generate a new token with "repo" and "workflow" scopes.`,
+        });
+        return;
+      }
+
+      // 3. Verify target branch is main and retrieve latest base commit + tree SHA
+      const targetBranch = 'main';
+      const refRes = await githubApiRequest<{object?: {sha?: string}}>(
+        `${repoApiPath}/git/ref/heads/${targetBranch}`,
+        {
+          method: 'GET',
+          token: cleanToken,
+        },
+      );
+
+      if (!refRes.ok || !refRes.data?.object?.sha) {
+        res
+          .status(
+            refRes.isRateLimited
+              ? 429
+              : refRes.status === 404 ||
+                  refRes.status === 401 ||
+                  refRes.status === 403
+                ? refRes.status
+                : 502,
+          )
+          .json({
+            needsReconnect:
+              !refRes.isRateLimited &&
+              (refRes.status === 401 || refRes.status === 403),
+            error: `Target branch "${targetBranch}" could not be verified on ${targetOwner}/${sanitizedRepo} (${refRes.status}): ${refRes.errorMessage}`,
+          });
+        return;
+      }
+
+      const latestCommitSha: string = refRes.data.object.sha;
+
+      const baseCommitRes = await githubApiRequest<{tree?: {sha?: string}}>(
+        `${repoApiPath}/git/commits/${latestCommitSha}`,
+        {
+          method: 'GET',
+          token: cleanToken,
+        },
+      );
+
+      const baseTreeSha: string | undefined = baseCommitRes.data?.tree?.sha;
+      if (!baseCommitRes.ok || !baseTreeSha) {
+        res.status(baseCommitRes.isRateLimited ? 429 : 502).json({
+          error: `Failed to verify base commit ${latestCommitSha} on ${targetOwner}/${sanitizedRepo} (${baseCommitRes.status}): ${baseCommitRes.errorMessage}`,
+        });
+        return;
+      }
+
+      const existingTreeRes = await githubApiRequest<{
+        tree?: Array<{type?: string; path?: string; sha?: string}>;
+      }>(`${repoApiPath}/git/trees/${baseTreeSha}?recursive=1`, {
+        method: 'GET',
+        token: cleanToken,
+      });
+
+      if (!existingTreeRes.ok || !Array.isArray(existingTreeRes.data?.tree)) {
+        res
+          .status(
+            existingTreeRes.isRateLimited
+              ? 429
+              : existingTreeRes.status === 404 ||
+                  existingTreeRes.status === 401 ||
+                  existingTreeRes.status === 403
+                ? existingTreeRes.status
+                : 502,
+          )
+          .json({
+            needsReconnect:
+              !existingTreeRes.isRateLimited &&
+              (existingTreeRes.status === 401 ||
+                existingTreeRes.status === 403 ||
+                existingTreeRes.status === 404),
+            error: `Failed to inspect existing repository tree (${existingTreeRes.status}): ${existingTreeRes.errorMessage}`,
+          });
+        return;
+      }
+
+      const existingBlobShaByPath = new Map<string, string>();
+      for (const entry of existingTreeRes.data.tree) {
+        if (entry?.type === 'blob' && entry?.path && entry?.sha) {
+          existingBlobShaByPath.set(String(entry.path), String(entry.sha));
+        }
+      }
+
+      // 4. Collect local files & diff against base_tree so untouched repo files are never overwritten or deleted
       const ignoredDirs = new Set([
         'node_modules',
         'dist',
@@ -817,7 +1227,7 @@ async function startServer() {
         '.netlify',
       ]);
 
-      const rawFiles: Array<{
+      const changedFiles: Array<{
         path: string;
         contentBase64: string;
       }> = [];
@@ -843,115 +1253,209 @@ async function startServer() {
           if (entry.isDirectory()) {
             walkDir(fullPath, relPath);
           } else if (entry.isFile()) {
-            const contentBase64 = fs.readFileSync(fullPath).toString('base64');
-            rawFiles.push({
-              path: relPath,
-              contentBase64,
-            });
+            const rawBuf = fs.readFileSync(fullPath);
+            const localGitBlobSha = crypto
+              .createHash('sha1')
+              .update(`blob ${rawBuf.length}\0`)
+              .update(rawBuf)
+              .digest('hex');
+            if (existingBlobShaByPath.get(relPath) !== localGitBlobSha) {
+              changedFiles.push({
+                path: relPath,
+                contentBase64: rawBuf.toString('base64'),
+              });
+            }
           }
         }
       }
 
       walkDir(__dirname);
 
-      const treeItems: Array<{
-        path: string;
-        mode: '100644';
-        type: 'blob';
-        sha: string;
-      }> = [];
+      const workflowChangedFiles = changedFiles.filter(f =>
+        f.path.startsWith('.github/workflows/'),
+      );
+      const nonWorkflowChangedFiles = changedFiles.filter(
+        f => !f.path.startsWith('.github/workflows/'),
+      );
+      const missingWorkflowScope =
+        workflowChangedFiles.length > 0 &&
+        rawOauthScopes.trim().length > 0 &&
+        !oauthScopes.includes('workflow');
 
-      for (const file of rawFiles) {
-        const blobRes = await axios.post(
-          `https://api.github.com/repos/${authedLogin}/${sanitizedRepo}/git/blobs`,
-          {
-            content: file.contentBase64,
-            encoding: 'base64',
-          },
-          {
-            headers: ghHeaders,
-            validateStatus: () => true,
-          },
-        );
-        if (blobRes.status !== 201 || !blobRes.data?.sha) {
-          res.status(500).json({
-            error: `Failed to create blob for ${file.path} (${blobRes.status}): ${
-              blobRes.data?.message || 'Unknown error'
-            }`,
+      let filesToCommit = changedFiles;
+      const skippedWorkflowFiles: string[] = [];
+
+      if (missingWorkflowScope) {
+        if (nonWorkflowChangedFiles.length === 0) {
+          res.status(403).json({
+            needsReconnect: true,
+            error:
+              'Your GitHub token does not have the "workflow" scope required to push .github/workflows/deploy-pages.yml (GitHub rejects tree creation with 404/422 without it). Please generate a new token with both "repo" and "workflow" scopes.',
           });
           return;
         }
-        treeItems.push({
-          path: file.path,
-          mode: '100644',
-          type: 'blob',
-          sha: blobRes.data.sha,
-        });
+        filesToCommit = nonWorkflowChangedFiles;
+        skippedWorkflowFiles.push(...workflowChangedFiles.map(f => f.path));
       }
 
-      const treeRes = await axios.post(
-        `https://api.github.com/repos/${authedLogin}/${sanitizedRepo}/git/trees`,
-        {
-          tree: treeItems,
-        },
-        {
-          headers: ghHeaders,
-          validateStatus: () => true,
-        },
+      const touchesWorkflowFiles = filesToCommit.some(f =>
+        f.path.startsWith('.github/workflows/'),
       );
 
-      if (treeRes.status !== 201 || !treeRes.data?.sha) {
-        res.status(500).json({
-          error: `Failed to create Git tree (${treeRes.status}): ${
-            treeRes.data?.message || 'Unknown error'
-          }`,
+      let finalCommitSha = latestCommitSha;
+      let commitUrl = `https://github.com/${targetOwner}/${sanitizedRepo}/commit/${latestCommitSha}`;
+      let noNewMainChanges = false;
+
+      if (filesToCommit.length === 0) {
+        noNewMainChanges = true;
+      } else {
+        const blobResults = await mapWithConcurrency(
+          filesToCommit,
+          6,
+          async file => {
+            const blobRes = await githubApiRequest<{sha?: string}>(
+              `${repoApiPath}/git/blobs`,
+              {
+                method: 'POST',
+                token: cleanToken,
+                body: {
+                  content: file.contentBase64,
+                  encoding: 'base64',
+                },
+              },
+            );
+            return {file, blobRes};
+          },
+        );
+
+        const failedBlob = blobResults.find(
+          r => !r.blobRes.ok || !r.blobRes.data?.sha,
+        );
+        if (failedBlob) {
+          const b = failedBlob.blobRes;
+          const isPermErr =
+            !b.isRateLimited &&
+            (b.status === 401 || b.status === 403 || b.status === 404);
+          res
+            .status(b.isRateLimited ? 429 : isPermErr ? b.status : 500)
+            .json({
+              needsReconnect: isPermErr,
+              error: `Failed to create blob for ${failedBlob.file.path} (${b.status}): ${b.errorMessage}`,
+            });
+          return;
+        }
+
+        const treeItems = blobResults.map(r => ({
+          path: r.file.path,
+          mode: '100644' as const,
+          type: 'blob' as const,
+          sha: String(r.blobRes.data!.sha),
+        }));
+
+        // 5. Create Git tree anchored to verified baseTreeSha
+        const treeRes = await githubApiRequest<{sha?: string}>(
+          `${repoApiPath}/git/trees`,
+          {
+            method: 'POST',
+            token: cleanToken,
+            body: {
+              base_tree: baseTreeSha,
+              tree: treeItems,
+            },
+          },
+        );
+
+        if (!treeRes.ok || !treeRes.data?.sha) {
+          if (treeRes.isRateLimited) {
+            res.status(429).json({error: treeRes.errorMessage});
+            return;
+          }
+          const isWorkflowOrAuthFailure =
+            treeRes.status === 404 ||
+            treeRes.status === 403 ||
+            treeRes.status === 422;
+          const workflowHint = touchesWorkflowFiles
+            ? ' Because this update includes .github/workflows/deploy-pages.yml, your GitHub token also needs the "workflow" scope (classic PAT: repo + workflow; fine-grained PAT: Contents + Workflows Read and write).'
+            : '';
+          res.status(isWorkflowOrAuthFailure ? 403 : 500).json({
+            needsReconnect: isWorkflowOrAuthFailure || treeRes.status === 401,
+            error: `Failed to create Git tree (${treeRes.status}): ${treeRes.errorMessage}.${workflowHint} Please reconnect GitHub or generate a new token with full write permissions for ${targetOwner}/${sanitizedRepo}.`,
+          });
+          return;
+        }
+
+        const commitRes = await githubApiRequest<{sha?: string}>(
+          `${repoApiPath}/git/commits`,
+          {
+            method: 'POST',
+            token: cleanToken,
+            body: {
+              message:
+                (typeof commitMessage === 'string' && commitMessage.trim()) ||
+                'chore: sync Vega Web Netlify backend, proxy fixes, and GitHub Pages deployment',
+              tree: treeRes.data.sha,
+              parents: [latestCommitSha],
+            },
+          },
+        );
+
+        if (!commitRes.ok || !commitRes.data?.sha) {
+          res.status(commitRes.isRateLimited ? 429 : 500).json({
+            error: `Failed to create Git commit (${commitRes.status}): ${commitRes.errorMessage}`,
+          });
+          return;
+        }
+
+        // 6. Fast-forward main branch reference and confirm commit on GitHub
+        const updateRefRes = await githubApiRequest<{object?: {sha?: string}}>(
+          `${repoApiPath}/git/refs/heads/${targetBranch}`,
+          {
+            method: 'PATCH',
+            token: cleanToken,
+            body: {
+              sha: commitRes.data.sha,
+              force: false,
+            },
+          },
+        );
+
+        if (
+          !updateRefRes.ok ||
+          updateRefRes.data?.object?.sha !== commitRes.data.sha
+        ) {
+          if (updateRefRes.isRateLimited) {
+            res.status(429).json({error: updateRefRes.errorMessage});
+            return;
+          }
+          const isAuthFail =
+            updateRefRes.status === 401 ||
+            updateRefRes.status === 403 ||
+            updateRefRes.status === 422;
+          res.status(isAuthFail ? updateRefRes.status : 500).json({
+            needsReconnect: isAuthFail,
+            error: `Failed to update ${targetBranch} branch reference (${updateRefRes.status}): ${updateRefRes.errorMessage}`,
+          });
+          return;
+        }
+
+        const confirmCommitRes = await githubApiRequest<{
+          sha?: string;
+          html_url?: string;
+        }>(`${repoApiPath}/commits/${commitRes.data.sha}`, {
+          method: 'GET',
+          token: cleanToken,
         });
-        return;
-      }
+        if (!confirmCommitRes.ok || !confirmCommitRes.data?.sha) {
+          res.status(502).json({
+            error: `Commit ${commitRes.data.sha} was created but could not be verified on GitHub (${confirmCommitRes.status}): ${confirmCommitRes.errorMessage}`,
+          });
+          return;
+        }
 
-      const commitRes = await axios.post(
-        `https://api.github.com/repos/${authedLogin}/${sanitizedRepo}/git/commits`,
-        {
-          message:
-            (typeof commitMessage === 'string' && commitMessage.trim()) ||
-            'feat: migrate Vega Web backend to Netlify Functions and remove Render/Northflank configs',
-          tree: treeRes.data.sha,
-          parents: [latestCommitSha],
-        },
-        {
-          headers: ghHeaders,
-          validateStatus: () => true,
-        },
-      );
-
-      if (commitRes.status !== 201 || !commitRes.data?.sha) {
-        res.status(500).json({
-          error: `Failed to create Git commit (${commitRes.status}): ${
-            commitRes.data?.message || 'Unknown error'
-          }`,
-        });
-        return;
-      }
-
-      const updateRefRes = await axios.patch(
-        `https://api.github.com/repos/${authedLogin}/${sanitizedRepo}/git/refs/heads/main`,
-        {
-          sha: commitRes.data.sha,
-          force: true,
-        },
-        {
-          headers: ghHeaders,
-          validateStatus: () => true,
-        },
-      );
-
-      if (updateRefRes.status !== 200) {
-        res.status(500).json({
-          error: `Failed to update main branch reference (${updateRefRes.status}): ${
-            updateRefRes.data?.message || 'Unknown error'
-          }`,
-        });
-        return;
+        finalCommitSha = String(confirmCommitRes.data.sha);
+        commitUrl =
+          String(confirmCommitRes.data.html_url || '') ||
+          `https://github.com/${targetOwner}/${sanitizedRepo}/commit/${finalCommitSha}`;
       }
 
       const sanitizeRemoteUrlForBuild = (raw: unknown): string => {
@@ -965,7 +1469,16 @@ async function startServer() {
             h === 'localhost' ||
             h === '127.0.0.1' ||
             h === '0.0.0.0' ||
-            h === '::1'
+            h === '::1' ||
+            h.endsWith('.onrender.com') ||
+            h.endsWith('.northflank.app') ||
+            h.endsWith('.northflank.run') ||
+            h.endsWith('.up.railway.app') ||
+            h === 'github.io' ||
+            h.endsWith('.github.io') ||
+            h.endsWith('.gitlab.io') ||
+            h.endsWith('.bitbucket.io') ||
+            h.endsWith('.surge.sh')
           ) {
             return '';
           }
@@ -978,10 +1491,16 @@ async function startServer() {
         }
       };
 
-      const buildRemoteBackendUrl = sanitizeRemoteUrlForBuild(
-        remoteBackendUrl || process.env.VITE_REMOTE_BACKEND_URL,
-      );
-      if (buildRemoteBackendUrl) {
+      const buildRemoteBackendUrl =
+        sanitizeRemoteUrlForBuild(
+          remoteBackendUrl || process.env.VITE_REMOTE_BACKEND_URL,
+        ) || 'https://vegawebs.netlify.app';
+
+      let pagesEnabled = false;
+      let pagesUrl = `https://${targetOwner}.github.io/${sanitizedRepo}/`;
+      let pagesError: string | undefined;
+
+      try {
         await execFileAsync('npm', ['run', 'build'], {
           cwd: __dirname,
           timeout: 120000,
@@ -989,17 +1508,245 @@ async function startServer() {
             ...process.env,
             VITE_REMOTE_BACKEND_URL: buildRemoteBackendUrl,
           },
-        }).catch(() => {});
+        });
+
+        const distDir = path.join(__dirname, 'dist');
+        const distIndex = path.join(distDir, 'index.html');
+        if (!fs.existsSync(distIndex)) {
+          throw new Error('Built dist/index.html missing after vite build');
+        }
+
+        fs.copyFileSync(distIndex, path.join(distDir, '404.html'));
+        fs.writeFileSync(path.join(distDir, '.nojekyll'), '', 'utf8');
+
+        const existingPagesRef = await githubApiRequest<{
+          object?: {sha?: string};
+        }>(`${repoApiPath}/git/ref/heads/gh-pages`, {
+          method: 'GET',
+          token: cleanToken,
+        });
+
+        const existingPagesBlobByPath = new Map<string, string>();
+        if (existingPagesRef.ok && existingPagesRef.data?.object?.sha) {
+          const pagesCommitRes = await githubApiRequest<{
+            tree?: {sha?: string};
+          }>(`${repoApiPath}/git/commits/${existingPagesRef.data.object.sha}`, {
+            method: 'GET',
+            token: cleanToken,
+          });
+          if (pagesCommitRes.ok && pagesCommitRes.data?.tree?.sha) {
+            const pagesTreeRes = await githubApiRequest<{
+              tree?: Array<{type?: string; path?: string; sha?: string}>;
+            }>(
+              `${repoApiPath}/git/trees/${pagesCommitRes.data.tree.sha}?recursive=1`,
+              {method: 'GET', token: cleanToken},
+            );
+            if (pagesTreeRes.ok && Array.isArray(pagesTreeRes.data?.tree)) {
+              for (const entry of pagesTreeRes.data.tree) {
+                if (entry?.type === 'blob' && entry?.path && entry?.sha) {
+                  existingPagesBlobByPath.set(
+                    String(entry.path),
+                    String(entry.sha),
+                  );
+                }
+              }
+            }
+          }
+        }
+
+        const distFiles: Array<{
+          path: string;
+          contentBase64: string;
+          localSha: string;
+        }> = [];
+        function walkDist(dir: string, relBase = '') {
+          const entries = fs.readdirSync(dir, {withFileTypes: true});
+          for (const entry of entries) {
+            const relPath = relBase ? `${relBase}/${entry.name}` : entry.name;
+            const fullPath = path.join(dir, entry.name);
+            if (entry.isDirectory()) {
+              walkDist(fullPath, relPath);
+            } else if (entry.isFile()) {
+              const rawBuf = fs.readFileSync(fullPath);
+              const localSha = crypto
+                .createHash('sha1')
+                .update(`blob ${rawBuf.length}\0`)
+                .update(rawBuf)
+                .digest('hex');
+              distFiles.push({
+                path: relPath,
+                contentBase64: rawBuf.toString('base64'),
+                localSha,
+              });
+            }
+          }
+        }
+        walkDist(distDir);
+
+        const ghPagesTreeItems = await mapWithConcurrency(
+          distFiles,
+          6,
+          async df => {
+            const existingSha = existingPagesBlobByPath.get(df.path);
+            if (existingSha && existingSha === df.localSha) {
+              return {
+                path: df.path,
+                mode: '100644' as const,
+                type: 'blob' as const,
+                sha: existingSha,
+              };
+            }
+            const bRes = await githubApiRequest<{sha?: string}>(
+              `${repoApiPath}/git/blobs`,
+              {
+                method: 'POST',
+                token: cleanToken,
+                body: {content: df.contentBase64, encoding: 'base64'},
+              },
+            );
+            if (!bRes.ok || !bRes.data?.sha) {
+              throw new Error(
+                `Failed to create gh-pages blob for ${df.path} (${bRes.status}): ${bRes.errorMessage}`,
+              );
+            }
+            return {
+              path: df.path,
+              mode: '100644' as const,
+              type: 'blob' as const,
+              sha: bRes.data.sha,
+            };
+          },
+        );
+
+        const ghPagesTreeRes = await githubApiRequest<{sha?: string}>(
+          `${repoApiPath}/git/trees`,
+          {
+            method: 'POST',
+            token: cleanToken,
+            body: {tree: ghPagesTreeItems},
+          },
+        );
+        if (!ghPagesTreeRes.ok || !ghPagesTreeRes.data?.sha) {
+          throw new Error(
+            `Failed to create gh-pages Git tree (${ghPagesTreeRes.status}): ${ghPagesTreeRes.errorMessage}`,
+          );
+        }
+
+        const ghPagesCommitPayload: Record<string, unknown> = {
+          message: 'Deploy Vega Web to GitHub Pages',
+          tree: ghPagesTreeRes.data.sha,
+        };
+        if (existingPagesRef.ok && existingPagesRef.data?.object?.sha) {
+          ghPagesCommitPayload.parents = [existingPagesRef.data.object.sha];
+        }
+
+        const ghPagesCommitRes = await githubApiRequest<{sha?: string}>(
+          `${repoApiPath}/git/commits`,
+          {
+            method: 'POST',
+            token: cleanToken,
+            body: ghPagesCommitPayload,
+          },
+        );
+        if (!ghPagesCommitRes.ok || !ghPagesCommitRes.data?.sha) {
+          throw new Error(
+            `Failed to create gh-pages commit (${ghPagesCommitRes.status}): ${ghPagesCommitRes.errorMessage}`,
+          );
+        }
+
+        if (existingPagesRef.ok) {
+          const patchPagesRef = await githubApiRequest(
+            `${repoApiPath}/git/refs/heads/gh-pages`,
+            {
+              method: 'PATCH',
+              token: cleanToken,
+              body: {sha: ghPagesCommitRes.data.sha, force: false},
+            },
+          );
+          if (!patchPagesRef.ok) {
+            throw new Error(
+              `Failed to update gh-pages ref (${patchPagesRef.status}): ${patchPagesRef.errorMessage}`,
+            );
+          }
+        } else {
+          const createPagesRef = await githubApiRequest(
+            `${repoApiPath}/git/refs`,
+            {
+              method: 'POST',
+              token: cleanToken,
+              body: {ref: 'refs/heads/gh-pages', sha: ghPagesCommitRes.data.sha},
+            },
+          );
+          if (!createPagesRef.ok) {
+            throw new Error(
+              `Failed to create gh-pages ref (${createPagesRef.status}): ${createPagesRef.errorMessage}`,
+            );
+          }
+        }
+
+        const pagesInfoRes = await githubApiRequest<{
+          html_url?: string;
+          source?: {branch?: string};
+        }>(`${repoApiPath}/pages`, {
+          method: 'GET',
+          token: cleanToken,
+        });
+
+        if (pagesInfoRes.status === 404) {
+          const createPagesSite = await githubApiRequest<{html_url?: string}>(
+            `${repoApiPath}/pages`,
+            {
+              method: 'POST',
+              token: cleanToken,
+              body: {source: {branch: 'gh-pages', path: '/'}},
+            },
+          );
+          if (createPagesSite.ok || createPagesSite.status === 409) {
+            pagesEnabled = true;
+            if (createPagesSite.data?.html_url) {
+              pagesUrl = createPagesSite.data.html_url;
+            }
+          } else {
+            pagesError =
+              createPagesSite.errorMessage ||
+              `GitHub Pages activation returned HTTP ${createPagesSite.status}`;
+          }
+        } else if (pagesInfoRes.ok) {
+          pagesEnabled = true;
+          if (pagesInfoRes.data?.html_url) {
+            pagesUrl = pagesInfoRes.data.html_url;
+          }
+          if (pagesInfoRes.data?.source?.branch !== 'gh-pages') {
+            await githubApiRequest(`${repoApiPath}/pages`, {
+              method: 'PUT',
+              token: cleanToken,
+              body: {source: {branch: 'gh-pages', path: '/'}},
+            });
+          }
+        } else {
+          pagesEnabled = true;
+        }
+      } catch (pagesErr: any) {
+        pagesError =
+          pagesErr?.message || 'Could not update gh-pages deployment branch';
       }
 
-      const htmlUrl = `https://github.com/${authedLogin}/${sanitizedRepo}`;
+      const htmlUrl = `https://github.com/${targetOwner}/${sanitizedRepo}`;
       res.json({
         success: true,
         repoUrl: htmlUrl,
-        owner: authedLogin,
+        owner: targetOwner,
         repo: sanitizedRepo,
-        filesPushed: treeItems.length,
-        commitSha: commitRes.data.sha,
+        branch: targetBranch,
+        authedAs: authedLogin,
+        filesPushed: changedFiles.length,
+        noNewMainChanges,
+        baseCommitSha: latestCommitSha,
+        commitSha: finalCommitSha,
+        commitUrl,
+        pagesEnabled,
+        pagesUrl,
+        pagesError,
       });
     } catch (err: any) {
       res.status(500).json({

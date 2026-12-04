@@ -19,7 +19,16 @@ function sanitizeViteRemoteBackendUrl(raw?: string): string {
       host === 'localhost' ||
       host === '127.0.0.1' ||
       host === '0.0.0.0' ||
-      host === '::1'
+      host === '::1' ||
+      host.endsWith('.onrender.com') ||
+      host.endsWith('.northflank.app') ||
+      host.endsWith('.northflank.run') ||
+      host.endsWith('.up.railway.app') ||
+      host === 'github.io' ||
+      host.endsWith('.github.io') ||
+      host.endsWith('.gitlab.io') ||
+      host.endsWith('.bitbucket.io') ||
+      host.endsWith('.surge.sh')
     ) {
       return '';
     }

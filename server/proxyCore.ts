@@ -69,6 +69,60 @@ function maybeDecompressBuffer(
   return {data: buf, decompressed: false};
 }
 
+function isSmallRangeRequestHeader(headers?: Record<string, string>): boolean {
+  if (!headers) return false;
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === 'range') {
+      const m = /^bytes=(\d+)-(\d+)$/i.exec(String(v || '').trim());
+      if (m) {
+        const start = Number(m[1]);
+        const end = Number(m[2]);
+        if (Number.isFinite(start) && Number.isFinite(end) && end >= start && end - start <= 65536) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function isBinaryMediaBufferResponse(
+  resHeaders: Record<string, any>,
+  firstChunk?: Buffer,
+): boolean {
+  const ct = String(resHeaders?.['content-type'] || '').toLowerCase();
+  if (
+    ct.startsWith('video/') ||
+    ct.startsWith('audio/') ||
+    ct.includes('application/x-matroska') ||
+    ct.includes('video/x-matroska')
+  ) {
+    return true;
+  }
+  const cl = Number(resHeaders?.['content-length'] || 0);
+  if (Number.isFinite(cl) && cl > 4 * 1024 * 1024) {
+    return true;
+  }
+  if (firstChunk && firstChunk.length >= 12) {
+    // Matroska / WebM EBML magic bytes: 1A 45 DF A3
+    if (
+      firstChunk[0] === 0x1a &&
+      firstChunk[1] === 0x45 &&
+      firstChunk[2] === 0xdf &&
+      firstChunk[3] === 0xa3
+    ) {
+      return true;
+    }
+    // MP4 ftyp box magic bytes at offset 4..8
+    if (firstChunk.slice(4, 8).toString('ascii') === 'ftyp') {
+      return true;
+    }
+  }
+  return false;
+}
+
+const MAX_BINARY_PROBE_BUFFER_BYTES = 65536;
+
 function nativeHttpRequestBuffer(opts: {
   url: string;
   method?: string;
@@ -87,6 +141,7 @@ function nativeHttpRequestBuffer(opts: {
     let settled = false;
     let req: http.ClientRequest | undefined;
     const timeoutMs = opts.timeoutMs ?? 6000;
+    const isSmallRangeProbe = isSmallRangeRequestHeader(opts.headers);
     const timer = setTimeout(() => {
       if (!settled) {
         settled = true;
@@ -127,10 +182,10 @@ function nativeHttpRequestBuffer(opts: {
         },
         res => {
           const chunks: Buffer[] = [];
-          res.on('data', chunk => {
-            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-          });
-          res.on('end', () => {
+          let totalBytes = 0;
+          let capAtProbeLimit = isSmallRangeProbe || isBinaryMediaBufferResponse(res.headers);
+
+          const finalizeResponse = (truncated: boolean) => {
             if (settled) return;
             settled = true;
             clearTimeout(timer);
@@ -138,8 +193,10 @@ function nativeHttpRequestBuffer(opts: {
             const headers: Record<string, string | string[] | undefined> = {
               ...res.headers,
             };
-            let finalData: Buffer = raw;
-            if (opts.decompress !== false) {
+            let finalData: Buffer = truncated
+              ? raw.slice(0, MAX_BINARY_PROBE_BUFFER_BYTES)
+              : raw;
+            if (!truncated && opts.decompress !== false) {
               const dec = maybeDecompressBuffer(
                 raw,
                 res.headers['content-encoding'],
@@ -156,6 +213,31 @@ function nativeHttpRequestBuffer(opts: {
               headers,
               data: finalData,
             });
+          };
+
+          res.on('data', chunk => {
+            if (settled) return;
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            if (chunks.length === 0 && !capAtProbeLimit) {
+              capAtProbeLimit = isBinaryMediaBufferResponse(res.headers, buf);
+            }
+            chunks.push(buf);
+            totalBytes += buf.length;
+            if (capAtProbeLimit && totalBytes >= MAX_BINARY_PROBE_BUFFER_BYTES) {
+              finalizeResponse(true);
+              try {
+                res.destroy();
+                req?.destroy();
+              } catch {}
+            }
+          });
+          res.on('end', () => {
+            finalizeResponse(false);
+          });
+          res.on('close', () => {
+            if (!settled && chunks.length > 0) {
+              finalizeResponse(capAtProbeLimit);
+            }
           });
           res.on('error', err => {
             if (!settled) {
@@ -1124,11 +1206,16 @@ export async function executeApiProxy(
       ? Buffer.from(params.bodyBase64, 'base64')
       : undefined;
 
+  const isSmallRangeProbeReq = isSmallRangeRequestHeader(outgoingHeaders);
   const PROXY_START = Date.now();
-  const PROXY_OVERALL_BUDGET_MS = options?.overallBudgetMs ?? 15000;
+  const PROXY_OVERALL_BUDGET_MS = isSmallRangeProbeReq
+    ? Math.min(options?.overallBudgetMs ?? 15000, 4000)
+    : options?.overallBudgetMs ?? 15000;
   const remainingBudgetMs = () =>
     Math.max(0, PROXY_OVERALL_BUDGET_MS - (Date.now() - PROXY_START));
-  const PROXY_DIRECT_TIMEOUT_MS = Math.min(6000, Math.floor(PROXY_OVERALL_BUDGET_MS * 0.6));
+  const PROXY_DIRECT_TIMEOUT_MS = isSmallRangeProbeReq
+    ? Math.min(3500, PROXY_OVERALL_BUDGET_MS)
+    : Math.min(6000, Math.floor(PROXY_OVERALL_BUDGET_MS * 0.6));
   const PROXY_ALT_TIMEOUT_MS = 3200;
   const PROXY_TUNNEL_TIMEOUT_MS = 4500;
 
@@ -1261,99 +1348,136 @@ export async function executeApiProxy(
             h2Req = client.request(h2Headers);
             let respHeaders: Record<string, any> = {};
             const chunks: Buffer[] = [];
+            let totalBytes = 0;
+            const isSmallRangeProbe = isSmallRangeRequestHeader(reqHeaders);
+            let capAtProbeLimit = isSmallRangeProbe;
+
+            const finalizeH2Response = () => {
+              if (resolved) return;
+              resolved = true;
+              clearTimeout(timer);
+              try {
+                h2Req?.close();
+                client?.close();
+              } catch {}
+              const statusCode = Number(respHeaders[':status'] || 200);
+              if (respHeaders['set-cookie']) {
+                const rawList = Array.isArray(respHeaders['set-cookie'])
+                  ? respHeaders['set-cookie'].map(String)
+                  : [String(respHeaders['set-cookie'])];
+                collectedSetCookies.push({url: targetUrl, values: rawList});
+              }
+              if (
+                redirectMode !== 'manual' &&
+                statusCode >= 300 &&
+                statusCode < 400 &&
+                respHeaders['location'] &&
+                redirectsLeft > 0
+              ) {
+                const nextUrlObj = assertSafePublicHttpUrl(
+                  new URL(
+                    String(respHeaders['location']),
+                    targetUrl,
+                  ).toString(),
+                );
+                const nextUrl = nextUrlObj.toString();
+                const nextMethod =
+                  statusCode === 307 || statusCode === 308 ? upperM : 'GET';
+                const nextBody =
+                  statusCode === 307 || statusCode === 308
+                    ? bodyBuf
+                    : undefined;
+                const mergedHeaders = {...reqHeaders};
+                if (respHeaders['set-cookie']) {
+                  const cookieKey =
+                    Object.keys(mergedHeaders).find(
+                      k => k.toLowerCase() === 'cookie',
+                    ) || 'Cookie';
+                  mergedHeaders[cookieKey] = mergeCookiesFromSetCookie(
+                    mergedHeaders[cookieKey],
+                    respHeaders['set-cookie'],
+                  );
+                }
+                return resolve(
+                  fetchProxyViaHttp2Internal(
+                    nextUrl,
+                    nextMethod,
+                    mergedHeaders,
+                    nextBody,
+                    redirectMode,
+                    redirectsLeft - 1,
+                    nextUrlObj.hostname.toLowerCase() === initialHostLower
+                      ? overrideIp
+                      : '',
+                    timeoutMs,
+                  ),
+                );
+              }
+
+              const cleanHeaders: Record<string, string | string[]> = {};
+              for (const [hk, hv] of Object.entries(respHeaders)) {
+                if (hk.startsWith(':') || hv === undefined) continue;
+                cleanHeaders[hk.toLowerCase()] = hv as string | string[];
+              }
+              const finalHost = parsed.hostname.toLowerCase();
+              const matchingCookies = collectedSetCookies.flatMap(entry => {
+                try {
+                  const eh = new URL(entry.url).hostname.toLowerCase();
+                  return eh === finalHost || finalHost.endsWith(`.${eh}`)
+                    ? entry.values
+                    : [];
+                } catch {
+                  return [];
+                }
+              });
+              if (matchingCookies.length > 0) {
+                cleanHeaders['set-cookie'] = matchingCookies;
+              }
+
+              const rawData = Buffer.concat(chunks);
+              resolve({
+                status: statusCode,
+                statusText: '',
+                headers: cleanHeaders,
+                data: capAtProbeLimit
+                  ? rawData.slice(0, MAX_BINARY_PROBE_BUFFER_BYTES)
+                  : rawData,
+                finalUrl: targetUrl,
+              });
+            };
 
             h2Req.on('response', h => {
               respHeaders = h;
+              const statusCode = Number(h[':status'] || 200);
+              if (statusCode < 300 && isBinaryMediaBufferResponse(h as Record<string, any>)) {
+                capAtProbeLimit = true;
+              }
             });
             h2Req.on('data', chunk => {
-              chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+              if (resolved) return;
+              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+              if (
+                chunks.length === 0 &&
+                !capAtProbeLimit &&
+                Number(respHeaders[':status'] || 200) < 300
+              ) {
+                capAtProbeLimit = isBinaryMediaBufferResponse(
+                  respHeaders as Record<string, any>,
+                  buf,
+                );
+              }
+              chunks.push(buf);
+              totalBytes += buf.length;
+              if (capAtProbeLimit && totalBytes >= MAX_BINARY_PROBE_BUFFER_BYTES) {
+                finalizeH2Response();
+              }
             });
             h2Req.on('end', () => {
-              if (!resolved) {
-                resolved = true;
-                clearTimeout(timer);
-                client?.close();
-                const statusCode = Number(respHeaders[':status'] || 200);
-                if (respHeaders['set-cookie']) {
-                  const rawList = Array.isArray(respHeaders['set-cookie'])
-                    ? respHeaders['set-cookie'].map(String)
-                    : [String(respHeaders['set-cookie'])];
-                  collectedSetCookies.push({url: targetUrl, values: rawList});
-                }
-                if (
-                  redirectMode !== 'manual' &&
-                  statusCode >= 300 &&
-                  statusCode < 400 &&
-                  respHeaders['location'] &&
-                  redirectsLeft > 0
-                ) {
-                  const nextUrlObj = assertSafePublicHttpUrl(
-                    new URL(
-                      String(respHeaders['location']),
-                      targetUrl,
-                    ).toString(),
-                  );
-                  const nextUrl = nextUrlObj.toString();
-                  const nextMethod =
-                    statusCode === 307 || statusCode === 308 ? upperM : 'GET';
-                  const nextBody =
-                    statusCode === 307 || statusCode === 308
-                      ? bodyBuf
-                      : undefined;
-                  const mergedHeaders = {...reqHeaders};
-                  if (respHeaders['set-cookie']) {
-                    const cookieKey =
-                      Object.keys(mergedHeaders).find(
-                        k => k.toLowerCase() === 'cookie',
-                      ) || 'Cookie';
-                    mergedHeaders[cookieKey] = mergeCookiesFromSetCookie(
-                      mergedHeaders[cookieKey],
-                      respHeaders['set-cookie'],
-                    );
-                  }
-                  return resolve(
-                    fetchProxyViaHttp2Internal(
-                      nextUrl,
-                      nextMethod,
-                      mergedHeaders,
-                      nextBody,
-                      redirectMode,
-                      redirectsLeft - 1,
-                      nextUrlObj.hostname.toLowerCase() === initialHostLower
-                        ? overrideIp
-                        : '',
-                      timeoutMs,
-                    ),
-                  );
-                }
-
-                const cleanHeaders: Record<string, string | string[]> = {};
-                for (const [hk, hv] of Object.entries(respHeaders)) {
-                  if (hk.startsWith(':') || hv === undefined) continue;
-                  cleanHeaders[hk.toLowerCase()] = hv as string | string[];
-                }
-                const finalHost = parsed.hostname.toLowerCase();
-                const matchingCookies = collectedSetCookies.flatMap(entry => {
-                  try {
-                    const eh = new URL(entry.url).hostname.toLowerCase();
-                    return eh === finalHost || finalHost.endsWith(`.${eh}`)
-                      ? entry.values
-                      : [];
-                  } catch {
-                    return [];
-                  }
-                });
-                if (matchingCookies.length > 0) {
-                  cleanHeaders['set-cookie'] = matchingCookies;
-                }
-
-                resolve({
-                  status: statusCode,
-                  statusText: '',
-                  headers: cleanHeaders,
-                  data: Buffer.concat(chunks),
-                  finalUrl: targetUrl,
-                });
+              finalizeH2Response();
+            });
+            h2Req.on('close', () => {
+              if (!resolved && chunks.length > 0) {
+                finalizeH2Response();
               }
             });
             h2Req.on('error', err => {
@@ -1616,7 +1740,26 @@ export async function executeApiProxy(
     }
   }
 
-  if (isProxyChallengeOrBlocked(response) && remainingBudgetMs() > 2600) {
+  const isCfMitigatedChallenge = (resp: any): boolean => {
+    if (!resp) return false;
+    const cfMit = String(resp.headers?.['cf-mitigated'] || '').toLowerCase();
+    if (cfMit.includes('challenge')) return true;
+    const buf = Buffer.isBuffer(resp.data)
+      ? resp.data
+      : Buffer.from(resp.data || []);
+    const preview = buf.slice(0, 2048).toString('utf8');
+    return (
+      preview.includes('<title>Just a moment...</title>') ||
+      preview.includes('cf-chl-widget') ||
+      preview.includes('_cf_chl_opt')
+    );
+  };
+
+  if (
+    isProxyChallengeOrBlocked(response) &&
+    !isCfMitigatedChallenge(response) &&
+    remainingBudgetMs() > 2600
+  ) {
     const altIps = await resolveAlternateEdgeIps(initialUrlObj.hostname);
     for (const ip of altIps.slice(0, 2)) {
       if (remainingBudgetMs() < 1600) break;

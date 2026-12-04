@@ -1989,7 +1989,9 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
           }
         }}
         onError={e => {
-          const isWebpageCandidate = isLikelyWebpageUrl(selectedStream?.link || '');
+          const isWebpageCandidate =
+            isLikelyWebpageUrl(selectedStream?.link || '') ||
+            selectedStream?.type?.toLowerCase() === 'iframe';
           const tried = triedDecoderStagesRef.current;
           const mediaErrCode = e.currentTarget.error?.code;
           const isMkvContainer =
@@ -2087,12 +2089,12 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
               transcodeAvailable === false &&
               (mediaErrCode === 3 || mediaErrCode === 4);
             setPlaybackError(
-              isWebpageCandidate
-                ? 'This server links to an HTML download/instruction page instead of a direct video stream. Switch server or open externally.'
-                : lastProxyDiagnosticRef.current ||
-                    (codecOrContainerUnsupported
-                      ? 'This .mkv video or its audio/video codec (e.g., HEVC/AC3/EAC3) is not supported natively in this browser and server-side FFmpeg transcoding is unavailable on Netlify Functions. Try an HLS/MP4 server, configure a self-hosted FFmpeg backend in Settings, or open in Vega Android / External Player.'
-                      : 'Stream failed to load or format is unsupported. Try switching server or opening in an external player.'),
+              lastProxyDiagnosticRef.current ||
+                (isWebpageCandidate
+                  ? 'This server links to an HTML download/instruction page instead of a direct video stream. Switch server or open externally.'
+                  : codecOrContainerUnsupported
+                    ? 'This .mkv video or its audio/video codec (e.g., HEVC/AC3/EAC3) is not supported natively in this browser and server-side FFmpeg transcoding is unavailable on Netlify Functions. Try an HLS/MP4 server, configure a self-hosted FFmpeg backend in Settings, or open in Vega Android / External Player.'
+                    : 'Stream failed to load or format is unsupported. Try switching server or opening in an external player.'),
             );
             setIsBuffering(false);
             if (diagUrl && !lastProxyDiagnosticRef.current) {

@@ -763,7 +763,7 @@ export const Settings: React.FC = () => {
                   <p
                     className="text-sm font-semibold"
                     style={{color: colors.onSurface}}>
-                    Remote Proxy Server
+                    Remote Proxy Server (Cloud Run / Netlify)
                   </p>
                   <p
                     className="text-xs"
@@ -771,8 +771,8 @@ export const Settings: React.FC = () => {
                     {isStaticOrGitHubPagesHost()
                       ? `Active static-host relay: ${getEffectiveApiBaseUrl() || 'https://vegawebs.netlify.app'}`
                       : getEffectiveApiBaseUrl()
-                        ? `Custom override active: ${getEffectiveApiBaseUrl()}`
-                        : `Active backend: Same-origin /api (${typeof window !== 'undefined' ? window.location.origin : ''})`}
+                        ? `Custom backend active: ${getEffectiveApiBaseUrl()}`
+                        : `Active backend: Same-origin /api (${typeof window !== 'undefined' ? window.location.origin : ''}) · Set a Cloud Run URL (e.g. https://service.run.app) for persistent FFmpeg streaming`}
                   </p>
                 </div>
               </div>
@@ -785,8 +785,8 @@ export const Settings: React.FC = () => {
                 onChange={e => setRemoteBackendUrlState(e.target.value)}
                 placeholder={
                   isStaticOrGitHubPagesHost()
-                    ? 'https://vegawebs.netlify.app'
-                    : 'Leave blank for same-origin /api (Netlify)'
+                    ? 'https://your-service.run.app or https://vegawebs.netlify.app'
+                    : 'https://your-service.run.app (blank = same-origin /api)'
                 }
                 className="flex-1 h-9 px-3 rounded-xl border text-xs outline-none"
                 style={{
@@ -817,7 +817,7 @@ export const Settings: React.FC = () => {
                       showAppDialog({
                         title: 'Invalid Backend URL',
                         message: allowLocal
-                          ? 'Please enter a full http:// or https:// URL (e.g. https://vegawebs.netlify.app) or leave blank for same-origin /api.'
+                          ? 'Please enter a full http:// or https:// URL (e.g. https://your-service.run.app or https://vegawebs.netlify.app) or leave blank for same-origin /api.'
                           : 'Please enter a full public https:// URL (localhost is not allowed on static hosts).',
                         variant: 'warning',
                       });
@@ -837,7 +837,7 @@ export const Settings: React.FC = () => {
                       title: updated ? 'Backend Saved' : 'Using Same-Origin /api',
                       message: updated
                         ? `Remote backend set to: ${updated}`
-                        : 'Using this site’s built-in /api Netlify/server backend automatically.',
+                        : 'Using this site’s built-in /api backend automatically.',
                       variant: 'success',
                     });
                   }}

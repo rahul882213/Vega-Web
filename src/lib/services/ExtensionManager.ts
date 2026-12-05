@@ -424,6 +424,7 @@ export class ExtensionManager {
     providerValue: string,
     sourceAuthor?: string,
   ): Promise<boolean> {
+    await extensionStorage.ready();
     if (this.isProviderReady(providerValue, sourceAuthor)) {
       return true;
     }
@@ -479,11 +480,28 @@ export class ExtensionManager {
     }
     this.initPromise = (async () => {
       const startedAt = debugLogStart('extensionManager.initialize', 'all');
+      await extensionStorage.ready();
+
       const installed = extensionStorage.getInstalledProviders();
-      const loadPromises = installed.map(provider =>
-        this.ensureProviderLoaded(provider.value, provider.source?.author),
+      const missing = installed.filter(
+        provider => !this.isProviderReady(provider.value, provider.source?.author),
       );
-      await Promise.allSettled(loadPromises);
+
+      if (missing.length > 0) {
+        let nextIdx = 0;
+        const workerCount = Math.min(4, missing.length);
+        await Promise.allSettled(
+          Array.from({length: workerCount}, async () => {
+            while (nextIdx < missing.length) {
+              const provider = missing[nextIdx++];
+              await this.ensureProviderLoaded(
+                provider.value,
+                provider.source?.author,
+              );
+            }
+          }),
+        );
+      }
 
       const sources = extensionStorage.getProviderSources();
       sources.forEach(source => {
@@ -493,6 +511,7 @@ export class ExtensionManager {
       });
       debugLogSuccess('extensionManager.initialize', 'all', startedAt, {
         installed: installed.length,
+        downloaded: missing.length,
       });
     })().finally(() => {
       this.initPromise = null;

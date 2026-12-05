@@ -91,7 +91,12 @@ export const ScrollList: React.FC<{routeParams: ScrollListRouteParams}> = ({
         if (list.length === 0) {
           setHasMore(false);
         } else {
-          setPosts(prev => (page === 1 ? list : [...prev, ...list]));
+          setPosts(prev => {
+            if (page === 1) return list;
+            const seen = new Set(prev.map(p => p.link));
+            const uniqueNext = list.filter(p => !seen.has(p.link));
+            return uniqueNext.length > 0 ? [...prev, ...uniqueNext] : prev;
+          });
         }
       } catch (err) {
         if (!cancelled) {

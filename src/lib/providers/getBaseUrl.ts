@@ -17,6 +17,9 @@ const PUNISHER_MODFLIX_JSON_URL =
   'https://raw.githubusercontent.com/punisher-303/providers/main/modflix.json';
 
 export const STALE_URL_HOSTS = [
+  'new3.cinevood.plus',
+  'cinevood.plus',
+  'one.1cinevood.baby',
   'one.cinevood.business',
   'animesalt.cx',
   'moviesleech.club',
@@ -26,10 +29,15 @@ export const STALE_URL_HOSTS = [
 ];
 
 export const FALLBACK_LIVE_MIRRORS: Record<string, BaseUrlEntry> = {
+  '1cinevood': {name: 'cinewood', url: 'https://cinevood.college'},
+  cinewood: {name: 'cinewood', url: 'https://cinevood.college'},
   w4u: {name: 'world4ufree', url: 'https://new2.world4ufree.watch'},
   movielinkbd: {name: 'movielinkbd', url: 'https://y85rfw.movielinkbd.at'},
   movielinkdb: {name: 'movielinkbd', url: 'https://y85rfw.movielinkbd.at'},
 };
+
+const ENRICHED_URLS_CACHE_KEY = 'vega_enriched_urls_v1';
+const ENRICHED_URLS_TS_KEY = 'vega_enriched_urls_ts_v1';
 
 export interface BaseUrlEntry {
   name?: string;
@@ -39,6 +47,7 @@ export interface BaseUrlEntry {
 let memoryModflixCache: Record<string, BaseUrlEntry> | null = null;
 let memoryModflixFetchedAt = 0;
 let inflightModflixPromise: Promise<Record<string, BaseUrlEntry>> | null = null;
+let backgroundPortalRefreshPromise: Promise<void> | null = null;
 
 const sourceUrlsCache = new Map<
   string,
@@ -232,6 +241,121 @@ function findUrlEntry(
   );
 }
 
+function applyMirrorOverrides(
+  zendaMap: Record<string, BaseUrlEntry>,
+  punisherMap: Record<string, BaseUrlEntry>,
+  liveMirrors: Record<string, BaseUrlEntry>,
+): Record<string, BaseUrlEntry> {
+  const merged: Record<string, BaseUrlEntry> = {
+    ...punisherMap,
+    ...zendaMap,
+    ...liveMirrors,
+  };
+
+  for (const [k, entry] of Object.entries(merged)) {
+    const rawUrl = String(entry?.url || '').toLowerCase();
+    if (STALE_URL_HOSTS.some(bad => rawUrl.includes(bad))) {
+      const lowerKey = k.toLowerCase();
+      const alt =
+        findUrlEntry(liveMirrors, k) ||
+        FALLBACK_LIVE_MIRRORS[k] ||
+        FALLBACK_LIVE_MIRRORS[lowerKey] ||
+        findUrlEntry(punisherMap, k);
+      if (alt?.url && !isStaleUrl(alt.url)) {
+        merged[k] = alt;
+      }
+    }
+  }
+
+  return merged;
+}
+
+function persistEnrichedUrlsMap(map: Record<string, BaseUrlEntry>): void {
+  if (Object.keys(map).length === 0) return;
+  memoryModflixCache = map;
+  memoryModflixFetchedAt = Date.now();
+  try {
+    cacheStorageService.setObject(ENRICHED_URLS_CACHE_KEY, map);
+    cacheStorageService.setObject(ENRICHED_URLS_TS_KEY, memoryModflixFetchedAt);
+  } catch {
+    // Ignore cache persistence errors
+  }
+}
+
+function triggerBackgroundPortalRefresh(
+  baseZendaMap: Record<string, BaseUrlEntry>,
+  initialPunisherMap: Record<string, BaseUrlEntry>,
+): void {
+  if (backgroundPortalRefreshPromise) return;
+  const fetchJson = async (url: string, timeoutMs: number) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, {
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      return res.ok ? await res.json() : null;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  backgroundPortalRefreshPromise = (async () => {
+    try {
+      const [punisherRes, liveW4uUrl, liveMlbdUrl] = await Promise.all([
+        Object.keys(initialPunisherMap).length > 0
+          ? Promise.resolve(initialPunisherMap)
+          : fetchJson(PUNISHER_MODFLIX_JSON_URL, 6000),
+        resolvePortalUrlViaProxy(
+          'https://world4ufree.vu/',
+          /https:\/\/[a-z0-9.-]*world4ufree\.[a-z]{2,}/i,
+          FALLBACK_LIVE_MIRRORS.w4u.url,
+        ),
+        resolvePortalUrlViaProxy(
+          'https://movielinkbd.com/',
+          /https:\/\/[a-z0-9-]+\.movielinkbd\.[a-z]{2,}/i,
+          FALLBACK_LIVE_MIRRORS.movielinkbd.url,
+        ),
+      ]);
+
+      const punisherMap: Record<string, BaseUrlEntry> =
+        punisherRes && typeof punisherRes === 'object'
+          ? (punisherRes as Record<string, BaseUrlEntry>)
+          : initialPunisherMap;
+
+      const liveMirrors: Record<string, BaseUrlEntry> = {
+        ...FALLBACK_LIVE_MIRRORS,
+        w4u: {
+          name: 'world4ufree',
+          url: liveW4uUrl || FALLBACK_LIVE_MIRRORS.w4u.url,
+        },
+        movielinkbd: {
+          name: 'movielinkbd',
+          url: liveMlbdUrl || FALLBACK_LIVE_MIRRORS.movielinkbd.url,
+        },
+        movielinkdb: {
+          name: 'movielinkbd',
+          url: liveMlbdUrl || FALLBACK_LIVE_MIRRORS.movielinkdb.url,
+        },
+      };
+
+      const refreshed = applyMirrorOverrides(
+        baseZendaMap,
+        punisherMap,
+        liveMirrors,
+      );
+      persistEnrichedUrlsMap(refreshed);
+    } catch {
+      // Ignore background portal refresh errors
+    } finally {
+      backgroundPortalRefreshPromise = null;
+    }
+  })();
+}
+
 async function buildEnrichedModflixMap(): Promise<Record<string, BaseUrlEntry>> {
   const fetchJson = async (url: string, timeoutMs: number) => {
     const controller = new AbortController();
@@ -249,19 +373,15 @@ async function buildEnrichedModflixMap(): Promise<Record<string, BaseUrlEntry>> 
     }
   };
 
-  const [zendaRes, punisherRes, liveW4uUrl, liveMlbdUrl] = await Promise.all([
-    fetchJson(ZENDA_URLS_JSON_URL, 8000),
-    fetchJson(PUNISHER_MODFLIX_JSON_URL, 6000),
-    resolvePortalUrlViaProxy(
-      'https://world4ufree.vu/',
-      /https:\/\/[a-z0-9.-]*world4ufree\.[a-z]{2,}/i,
-      FALLBACK_LIVE_MIRRORS.w4u.url,
-    ),
-    resolvePortalUrlViaProxy(
-      'https://movielinkbd.com/',
-      /https:\/\/[a-z0-9-]+\.movielinkbd\.[a-z]{2,}/i,
-      FALLBACK_LIVE_MIRRORS.movielinkbd.url,
-    ),
+  // Resolve primary urls.json + optional fast punisher mirror quickly (no blocking portal scrapes!)
+  const punisherFast = Promise.race([
+    fetchJson(PUNISHER_MODFLIX_JSON_URL, 2500),
+    new Promise<null>(resolve => setTimeout(() => resolve(null), 1500)),
+  ]);
+
+  const [zendaRes, punisherRes] = await Promise.all([
+    fetchJson(ZENDA_URLS_JSON_URL, 4000),
+    punisherFast,
   ]);
 
   const zendaMap: Record<string, BaseUrlEntry> =
@@ -274,46 +394,20 @@ async function buildEnrichedModflixMap(): Promise<Record<string, BaseUrlEntry>> 
       ? (punisherRes as Record<string, BaseUrlEntry>)
       : {};
 
-  const liveMirrors: Record<string, BaseUrlEntry> = {
-    w4u: {name: 'world4ufree', url: liveW4uUrl || FALLBACK_LIVE_MIRRORS.w4u.url},
-    movielinkbd: {
-      name: 'movielinkbd',
-      url: liveMlbdUrl || FALLBACK_LIVE_MIRRORS.movielinkbd.url,
-    },
-    movielinkdb: {
-      name: 'movielinkbd',
-      url: liveMlbdUrl || FALLBACK_LIVE_MIRRORS.movielinkdb.url,
-    },
-  };
+  const merged = applyMirrorOverrides(
+    zendaMap,
+    punisherMap,
+    FALLBACK_LIVE_MIRRORS,
+  );
 
-  const merged: Record<string, BaseUrlEntry> = {
-    ...punisherMap,
-    ...zendaMap,
-    ...liveMirrors,
-  };
-
-  for (const [k, entry] of Object.entries(merged)) {
-    const rawUrl = String(entry?.url || '').toLowerCase();
-    if (STALE_URL_HOSTS.some(bad => rawUrl.includes(bad))) {
-      const alt =
-        liveMirrors[k] ||
-        punisherMap[k] ||
-        Object.entries(punisherMap).find(
-          ([pk]) => pk.toLowerCase() === k.toLowerCase(),
-        )?.[1] ||
-        FALLBACK_LIVE_MIRRORS[k];
-      if (alt?.url && !isStaleUrl(alt.url)) {
-        merged[k] = alt;
-      }
-    }
-  }
+  // Refresh dynamic portals asynchronously without stalling provider search startup
+  triggerBackgroundPortalRefresh(zendaMap, punisherMap);
 
   if (Object.keys(merged).length > 0) {
-    memoryModflixCache = merged;
-    memoryModflixFetchedAt = Date.now();
+    persistEnrichedUrlsMap(merged);
     return merged;
   }
-  return memoryModflixCache || liveMirrors;
+  return memoryModflixCache || FALLBACK_LIVE_MIRRORS;
 }
 
 export async function getEnrichedUrlsMap(
@@ -326,6 +420,28 @@ export async function getEnrichedUrlsMap(
   ) {
     return memoryModflixCache;
   }
+
+  if (!forceRefresh && !memoryModflixCache) {
+    const storedMap = cacheStorageService.getObject<
+      Record<string, BaseUrlEntry>
+    >(ENRICHED_URLS_CACHE_KEY);
+    const storedTs = cacheStorageService.getObject<number>(ENRICHED_URLS_TS_KEY);
+    if (
+      storedMap &&
+      typeof storedMap === 'object' &&
+      storedTs &&
+      Date.now() - storedTs < ENRICH_CACHE_TTL
+    ) {
+      memoryModflixCache = applyMirrorOverrides(
+        storedMap,
+        {},
+        FALLBACK_LIVE_MIRRORS,
+      );
+      memoryModflixFetchedAt = storedTs;
+      return memoryModflixCache;
+    }
+  }
+
   if (!forceRefresh && inflightModflixPromise) {
     return inflightModflixPromise;
   }

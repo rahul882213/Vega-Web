@@ -125,6 +125,39 @@ function isWafChallengeHtml(text?: string | null): boolean {
   );
 }
 
+export function formatProviderErrorMessage(err: unknown): string {
+  const raw =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'string'
+        ? err
+        : 'Unknown provider error';
+  const msg = String(raw || '').trim();
+  const lower = msg.toLowerCase();
+
+  if (
+    lower.includes('cloudflare') ||
+    lower.includes('just a moment') ||
+    lower.includes('status code 403') ||
+    lower.includes('http 403')
+  ) {
+    return 'Cloudflare verification challenge (HTTP 403) blocked the proxy server IP.';
+  }
+  if (lower.includes('timed out') || lower.includes('aborterror') || lower.includes('aborted')) {
+    return 'Request timed out while waiting for the provider.';
+  }
+  if (lower.includes('status code 404') || lower.includes('http 404')) {
+    return 'Provider endpoint returned HTTP 404 (domain or path may have changed).';
+  }
+  if (/status code 5\d\d|http 5\d\d/i.test(msg)) {
+    return 'Provider or upstream proxy returned a server error (HTTP 5xx).';
+  }
+  if (lower.includes('no remote proxy backend')) {
+    return 'No proxy backend configured for this static host.';
+  }
+  return msg || 'Failed to load results from provider.';
+}
+
 async function serializeFormDataToMultipart(
   formData: FormData,
 ): Promise<{bodyBytes: Uint8Array; contentType: string}> {
@@ -776,10 +809,25 @@ export async function proxyFetch(
     }
   }
 
-  // Fallback to secondary /api/edge-proxy endpoint on remote backend if configured
+  const hasTriedOrigin = (ep: string): boolean => {
+    try {
+      const origin = ep.startsWith('http') ? new URL(ep).origin : 'same-origin';
+      return proxyEndpoints.some(tried => {
+        const triedOrigin = tried.startsWith('http')
+          ? new URL(tried).origin
+          : 'same-origin';
+        return triedOrigin === origin;
+      });
+    } catch {
+      return false;
+    }
+  };
+
+  // Fallback to secondary /api/edge-proxy only when its origin wasn't already tried as Cloudflare-blocked
   if (
     !edgeProxyUnsupported &&
     edgeEndpoint &&
+    !(blockedResult && hasTriedOrigin(edgeEndpoint)) &&
     remainingMs() > 1500 &&
     !init?.signal?.aborted
   ) {
@@ -850,12 +898,22 @@ export async function proxyFetch(
     }
   }
 
-  // 4. Fallback B: Parallel CORS Relays with tight 2.5s cap + failure cooldown
+  // 4. Fallback B: Parallel CORS Relays (only for headerless GET requests when not already in cooldown)
   let lastError: Error | null = null;
   const relaysRecentlyFailed =
     Date.now() - lastPublicRelayFailureAt < RELAY_FAILURE_COOLDOWN_MS;
+  const hasSensitiveOrAuthHeaders = Object.keys(headers).some(k => {
+    const lower = k.toLowerCase();
+    return (
+      lower === 'cookie' ||
+      lower === 'authorization' ||
+      lower === 'referer' ||
+      lower === 'origin'
+    );
+  });
   if (
     method === 'GET' &&
+    !hasSensitiveOrAuthHeaders &&
     !relaysRecentlyFailed &&
     remainingMs() > 1000 &&
     !init?.signal?.aborted
@@ -1569,6 +1627,16 @@ export function createProviderContext(
         method: 'GET',
         headers: options?.headers,
       });
+      if (
+        proxied.status === 403 ||
+        proxied.status === 429 ||
+        proxied.status === 503 ||
+        isWafChallengeHtml(proxied.bodyText)
+      ) {
+        throw new Error(
+          `Cloudflare verification challenge (HTTP ${proxied.status || 403}) blocked the proxy server IP for ${sanitizeUrlForLog(proxied.url || url)}.`,
+        );
+      }
       const cookieHeader = getCookiesForUrl(author, proxied.url || url);
       const cookieMap: Record<string, string> = {};
       cookieHeader.split(';').forEach(part => {
@@ -1576,11 +1644,7 @@ export function createProviderContext(
         if (k && v !== undefined) cookieMap[k] = v;
       });
       const cleanHtml =
-        proxied.status >= 200 &&
-        proxied.status < 400 &&
-        !isWafChallengeHtml(proxied.bodyText)
-          ? proxied.bodyText
-          : '';
+        proxied.status >= 200 && proxied.status < 400 ? proxied.bodyText : '';
       return {
         cookies: cookieHeader,
         cookie: cookieHeader,
@@ -1712,24 +1776,54 @@ export async function runProviderCatalog(
   }
 }
 
-function filterValidProviderPosts(posts: Post[]): Post[] {
+function filterValidProviderPosts(
+  posts: Post[],
+  providerValue?: string,
+): Post[] {
   if (!Array.isArray(posts)) return [];
-  const filtered = posts.filter(post => {
-    if (!post || typeof post.link !== 'string' || !post.link.trim()) {
-      return false;
+  const seenLinks = new Set<string>();
+  const normalized: Post[] = [];
+
+  for (const post of posts) {
+    if (!post || typeof post.link !== 'string') continue;
+    const rawLink = post.link.trim();
+    if (!rawLink) continue;
+
+    const cleanPath = rawLink.replace(/^https?:\/\/[^/]+/i, '');
+    const cleanTitle = typeof post.title === 'string' ? post.title.trim() : '';
+
+    // Filter out cross-site promo redirect cards on KatMoviesHd (/pikahd, /katdrama) and notice banners
+    if (
+      /^\/?(?:pikahd|katdrama|telegram|join-telegram|how-to-download)\/?$/i.test(
+        cleanPath,
+      )
+    ) {
+      continue;
     }
-    const cleanLink = post.link.trim().replace(/^https?:\/\/[^/]+/i, '');
-    const cleanTitle = (post.title || '').trim();
-    // Filter out cross-site promo redirect cards on KatMoviesHd (/pikahd, /katdrama) and similar notice banners
-    if (/^\/?(?:pikahd|katdrama|telegram|join-telegram|how-to-download)\/?$/i.test(cleanLink)) {
-      return false;
+    if (
+      /^new\s+(?:anime|show|movie|drama|series)s?\s+updated\s+on\s+/i.test(
+        cleanTitle,
+      )
+    ) {
+      continue;
     }
-    if (/^new\s+(?:anime|show|movie|drama|series)s?\s+updated\s+on\s+/i.test(cleanTitle)) {
-      return false;
+
+    const dedupeKey = `${rawLink.toLowerCase()}::${cleanTitle.toLowerCase()}`;
+    if (seenLinks.has(dedupeKey)) {
+      continue;
     }
-    return true;
-  });
-  return filtered.length > 0 ? filtered : posts;
+    seenLinks.add(dedupeKey);
+
+    normalized.push({
+      ...post,
+      title: cleanTitle || post.title || 'Untitled',
+      link: rawLink,
+      image: typeof post.image === 'string' ? post.image.trim() : '',
+      ...(providerValue && !post.provider ? {provider: providerValue} : {}),
+    });
+  }
+
+  return normalized;
 }
 
 export async function runProviderPosts(
@@ -1773,7 +1867,9 @@ export async function runProviderPosts(
       `${params.providerValue} getPosts(${params.filter})`,
       params.signal,
     );
-    const normalized = Array.isArray(res) ? filterValidProviderPosts(res) : [];
+    const normalized = Array.isArray(res)
+      ? filterValidProviderPosts(res, params.providerValue)
+      : [];
     debugLogSuccess('providerPosts', params.providerValue, startedAt, {
       filter: params.filter,
       count: normalized.length,
@@ -1797,8 +1893,12 @@ export async function runProviderSearchPosts(
     sourceAuthor?: string;
   },
 ): Promise<Post[]> {
+  const cleanQuery = String(params.searchQuery || '').trim();
+  if (!cleanQuery) {
+    return [];
+  }
   const startedAt = debugLogStart('providerSearch', params.providerValue, {
-    query: params.searchQuery,
+    query: cleanQuery,
     page: params.page,
   });
   try {
@@ -1817,7 +1917,7 @@ export async function runProviderSearchPosts(
     const res = await runWithTimeout(
       Promise.resolve(
         mod.getSearchPosts({
-          searchQuery: params.searchQuery,
+          searchQuery: cleanQuery,
           page: params.page,
           providerValue: params.providerValue,
           signal: params.signal || new AbortController().signal,
@@ -1828,7 +1928,9 @@ export async function runProviderSearchPosts(
       `${params.providerValue} getSearchPosts`,
       params.signal,
     );
-    const normalized = Array.isArray(res) ? filterValidProviderPosts(res) : [];
+    const normalized = Array.isArray(res)
+      ? filterValidProviderPosts(res, params.providerValue)
+      : [];
     debugLogSuccess('providerSearch', params.providerValue, startedAt, {
       count: normalized.length,
     });

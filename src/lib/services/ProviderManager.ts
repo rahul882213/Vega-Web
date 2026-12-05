@@ -48,7 +48,12 @@ export class ProviderManager {
   private async ensureModuleLoaded(
     providerValue: string,
     sourceAuthor?: string,
+    signal?: AbortSignal,
   ) {
+    await extensionStorage.ready();
+    if (signal?.aborted) {
+      throw new Error(`Request aborted for provider: ${providerValue}`);
+    }
     const current = this.getProviderModule(providerValue, sourceAuthor);
     if (
       current.module?.modules.posts &&
@@ -59,6 +64,9 @@ export class ProviderManager {
       return current;
     }
     await extensionManager.ensureProviderLoaded(providerValue, current.author);
+    if (signal?.aborted) {
+      throw new Error(`Request aborted for provider: ${providerValue}`);
+    }
     return this.getProviderModule(providerValue, current.author);
   }
 

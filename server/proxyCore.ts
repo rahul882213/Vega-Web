@@ -418,7 +418,11 @@ const PUNISHER_MODFLIX_JSON =
   'https://raw.githubusercontent.com/punisher-303/providers/main/modflix.json';
 
 const STALE_URL_HOSTS = [
+  'new3.cinevood.plus',
+  'cinevood.plus',
+  'one.1cinevood.baby',
   'one.cinevood.business',
+  'animesalt.cx',
   'moviesleech.club',
   'world4ufree.vu',
   'world4ufree.beer',
@@ -426,6 +430,8 @@ const STALE_URL_HOSTS = [
 ];
 
 const FALLBACK_LIVE_MIRRORS: Record<string, BaseUrlEntry> = {
+  '1cinevood': {name: 'cinewood', url: 'https://cinevood.college'},
+  cinewood: {name: 'cinewood', url: 'https://cinevood.college'},
   w4u: {name: 'world4ufree', url: 'https://new2.world4ufree.watch'},
   movielinkbd: {name: 'movielinkbd', url: 'https://y85rfw.movielinkbd.at'},
   movielinkdb: {name: 'movielinkbd', url: 'https://y85rfw.movielinkbd.at'},
@@ -577,6 +583,7 @@ async function resolvePortalUrl(
 let cachedModflixMap: Record<string, BaseUrlEntry> | null = null;
 let cachedModflixAt = 0;
 const MODFLIX_TTL_MS = 60 * 60 * 1000;
+let portalRefreshInflight = false;
 
 export async function fetchModflixBaseUrls(): Promise<
   Record<string, BaseUrlEntry>
@@ -585,9 +592,9 @@ export async function fetchModflixBaseUrls(): Promise<
   if (cachedModflixMap && now - cachedModflixAt < MODFLIX_TTL_MS) {
     return cachedModflixMap;
   }
-  const fetchJsonMap = async (target: string) => {
+  const fetchJsonMap = async (target: string, timeoutMs = 4500) => {
     const res = await nativeGetWithRedirects(target, {
-      timeoutMs: 6500,
+      timeoutMs,
       headers: {'User-Agent': DEFAULT_USER_AGENT, Accept: 'application/json'},
     });
     if (res.status < 200 || res.status >= 400) {
@@ -596,10 +603,67 @@ export async function fetchModflixBaseUrls(): Promise<
     return JSON.parse(res.data.toString('utf8')) as Record<string, BaseUrlEntry>;
   };
 
-  const [zendaRes, punisherRes, liveW4uUrl, liveMlbdUrl] =
-    await Promise.allSettled([
-      fetchJsonMap(ZENDA_URLS_JSON),
-      fetchJsonMap(PUNISHER_MODFLIX_JSON),
+  const zendaRes = await Promise.allSettled([
+    fetchJsonMap(ZENDA_URLS_JSON, 4500),
+  ]).then(r => r[0]);
+
+  const zendaMap: Record<string, BaseUrlEntry> =
+    zendaRes.status === 'fulfilled' &&
+    zendaRes.value &&
+    typeof zendaRes.value === 'object'
+      ? zendaRes.value
+      : {};
+
+  const applyOverrides = (
+    baseMap: Record<string, BaseUrlEntry>,
+    punisherMap: Record<string, BaseUrlEntry>,
+    w4uUrl: string,
+    mlbdUrl: string,
+  ): Record<string, BaseUrlEntry> => {
+    const merged: Record<string, BaseUrlEntry> = {
+      ...punisherMap,
+      ...baseMap,
+      ...FALLBACK_LIVE_MIRRORS,
+    };
+    merged.w4u = {name: 'world4ufree', url: w4uUrl};
+    merged.movielinkbd = {name: 'movielinkbd', url: mlbdUrl};
+    merged.movielinkdb = {name: 'movielinkbd', url: mlbdUrl};
+
+    for (const [k, entry] of Object.entries(merged)) {
+      const rawUrl = String(entry?.url || '').toLowerCase();
+      if (STALE_URL_HOSTS.some(bad => rawUrl.includes(bad))) {
+        const lowerKey = k.toLowerCase();
+        const fallbackAlt =
+          FALLBACK_LIVE_MIRRORS[k] || FALLBACK_LIVE_MIRRORS[lowerKey];
+        const punisherAlt =
+          punisherMap[k] ||
+          Object.entries(punisherMap).find(
+            ([pk]) => pk.toLowerCase() === lowerKey,
+          )?.[1];
+        if (fallbackAlt?.url) {
+          merged[k] = fallbackAlt;
+        } else if (
+          punisherAlt?.url &&
+          !STALE_URL_HOSTS.some(b => punisherAlt.url.toLowerCase().includes(b))
+        ) {
+          merged[k] = punisherAlt;
+        }
+      }
+    }
+    return merged;
+  };
+
+  const merged = applyOverrides(
+    zendaMap,
+    {},
+    FALLBACK_LIVE_MIRRORS.w4u.url,
+    FALLBACK_LIVE_MIRRORS.movielinkbd.url,
+  );
+
+  if (!portalRefreshInflight) {
+    portalRefreshInflight = true;
+    void Promise.allSettled([
+      fetchJsonMap(PUNISHER_MODFLIX_JSON, 5000),
       resolvePortalUrl(
         'https://world4ufree.vu/',
         /https:\/\/[a-z0-9.-]*world4ufree\.[a-z]{2,}/i,
@@ -610,53 +674,33 @@ export async function fetchModflixBaseUrls(): Promise<
         /https:\/\/[a-z0-9-]+\.movielinkbd\.[a-z]{2,}/i,
         FALLBACK_LIVE_MIRRORS.movielinkbd.url,
       ),
-    ]);
-
-  const zendaMap: Record<string, BaseUrlEntry> =
-    zendaRes.status === 'fulfilled' &&
-    zendaRes.value &&
-    typeof zendaRes.value === 'object'
-      ? zendaRes.value
-      : {};
-
-  const punisherMap: Record<string, BaseUrlEntry> =
-    punisherRes.status === 'fulfilled' &&
-    punisherRes.value &&
-    typeof punisherRes.value === 'object'
-      ? punisherRes.value
-      : {};
-
-  const merged: Record<string, BaseUrlEntry> = {...punisherMap, ...zendaMap};
-  const resolvedW4u =
-    liveW4uUrl.status === 'fulfilled'
-      ? liveW4uUrl.value
-      : FALLBACK_LIVE_MIRRORS.w4u.url;
-  const resolvedMlbd =
-    liveMlbdUrl.status === 'fulfilled'
-      ? liveMlbdUrl.value
-      : FALLBACK_LIVE_MIRRORS.movielinkbd.url;
-
-  merged.w4u = {name: 'world4ufree', url: resolvedW4u};
-  merged.movielinkbd = {name: 'movielinkbd', url: resolvedMlbd};
-  merged.movielinkdb = {name: 'movielinkbd', url: resolvedMlbd};
-
-  for (const [k, entry] of Object.entries(merged)) {
-    const rawUrl = String(entry?.url || '').toLowerCase();
-    if (STALE_URL_HOSTS.some(bad => rawUrl.includes(bad))) {
-      const alt =
-        punisherMap[k] ||
-        Object.entries(punisherMap).find(
-          ([pk]) => pk.toLowerCase() === k.toLowerCase(),
-        )?.[1];
-      if (
-        alt?.url &&
-        !STALE_URL_HOSTS.some(b => alt.url.toLowerCase().includes(b))
-      ) {
-        merged[k] = alt;
-      } else if (FALLBACK_LIVE_MIRRORS[k]) {
-        merged[k] = FALLBACK_LIVE_MIRRORS[k];
-      }
-    }
+    ])
+      .then(([punisherRes, liveW4uUrl, liveMlbdUrl]) => {
+        const punisherMap =
+          punisherRes.status === 'fulfilled' &&
+          punisherRes.value &&
+          typeof punisherRes.value === 'object'
+            ? punisherRes.value
+            : {};
+        const resolvedW4u =
+          liveW4uUrl.status === 'fulfilled'
+            ? liveW4uUrl.value
+            : FALLBACK_LIVE_MIRRORS.w4u.url;
+        const resolvedMlbd =
+          liveMlbdUrl.status === 'fulfilled'
+            ? liveMlbdUrl.value
+            : FALLBACK_LIVE_MIRRORS.movielinkbd.url;
+        cachedModflixMap = applyOverrides(
+          zendaMap,
+          punisherMap,
+          resolvedW4u,
+          resolvedMlbd,
+        );
+        cachedModflixAt = Date.now();
+      })
+      .finally(() => {
+        portalRefreshInflight = false;
+      });
   }
 
   if (Object.keys(merged).length > 0) {

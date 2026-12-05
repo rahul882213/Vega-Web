@@ -23,6 +23,9 @@ export type {ProbedStreamInfo};
 const parsedEnvPort = Number(process.env.PORT);
 const SERVER_PORT =
   Number.isFinite(parsedEnvPort) && parsedEnvPort > 0 ? parsedEnvPort : 3000;
+const API_ONLY =
+  String(process.env.API_ONLY || '').trim().toLowerCase() === 'true';
+const RUNTIME_ENV = process.env.K_SERVICE ? 'cloud-run' : 'node-express';
 const execFileAsync = promisify(execFile);
 
 function checkBinaryAvailable(bin: string, flag = '-version'): boolean {
@@ -204,11 +207,14 @@ async function startServer() {
     next();
   });
 
-  app.get(['/api/health', '/health'], (_req, res) => {
+  app.get(['/api/health', '/health', '/healthz'], (_req, res) => {
     res.json({
       ok: true,
       status: 'healthy',
       service: 'vega-web-server',
+      runtime: RUNTIME_ENV,
+      apiOnly: API_ONLY,
+      remoteBackendCapable: true,
       ffmpegAvailable: FFMPEG_AVAILABLE,
       ffprobeAvailable: FFPROBE_AVAILABLE,
       uptime: Math.floor(process.uptime()),
@@ -1761,13 +1767,22 @@ async function startServer() {
     });
   });
 
-  if (process.env.NODE_ENV !== 'production') {
+  if (process.env.NODE_ENV !== 'production' && !API_ONLY) {
     const {createServer: createViteServer} = await import('vite');
     const vite = await createViteServer({
       server: {middlewareMode: true},
       appType: 'spa',
     });
     app.use(vite.middlewares);
+  } else if (API_ONLY) {
+    app.get('/', (_req, res) => {
+      res.json({
+        ok: true,
+        service: 'vega-web-server',
+        runtime: RUNTIME_ENV,
+        apiOnly: true,
+      });
+    });
   } else {
     const distPath = path.join(__dirname, 'dist');
     const indexHtmlPath = path.join(distPath, 'index.html');
@@ -1779,17 +1794,42 @@ async function startServer() {
         res.sendFile(indexHtmlPath);
         return;
       }
-      res.status(503).json({
-        error: 'Frontend build (dist/index.html) not found. Run npm run build.',
+      res.status(200).json({
+        ok: true,
+        service: 'vega-web-server',
+        runtime: RUNTIME_ENV,
+        message: 'API backend running without dist/index.html',
       });
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(
-      `Vega Web server running on http://0.0.0.0:${PORT} (env=${process.env.NODE_ENV || 'development'}, ffmpeg=${FFMPEG_AVAILABLE}, ffprobe=${FFPROBE_AVAILABLE})`,
+      `Vega Web server running on http://0.0.0.0:${PORT} (env=${process.env.NODE_ENV || 'development'}, runtime=${RUNTIME_ENV}, apiOnly=${API_ONLY}, ffmpeg=${FFMPEG_AVAILABLE}, ffprobe=${FFPROBE_AVAILABLE})`,
     );
   });
+
+  // Disable requestTimeout for long-running HLS/DASH/MP4 video streaming & transcoding,
+  // and keep keepAliveTimeout slightly above Cloud Run / GCLB 60s idle connection window.
+  server.requestTimeout = 0;
+  server.keepAliveTimeout = 65000;
+  server.headersTimeout = 66000;
+
+  let shuttingDown = false;
+  const gracefulShutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`Received ${signal}, shutting down HTTP server cleanly...`);
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => {
+      process.exit(0);
+    }, 10000).unref();
+  };
+
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 }
 
 startServer();

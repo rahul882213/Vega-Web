@@ -1428,7 +1428,7 @@ async function startServer() {
             body: {
               message:
                 (typeof commitMessage === 'string' && commitMessage.trim()) ||
-                'chore: sync Vega Web Netlify backend, proxy fixes, and GitHub Pages deployment',
+                'chore: sync Vega Web hybrid frontend, proxy fixes, and GitHub Pages deployment',
               tree: treeRes.data.sha,
               parents: [latestCommitSha],
             },

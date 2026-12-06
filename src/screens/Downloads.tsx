@@ -9,12 +9,17 @@ import {
 import {useM3Colors} from '../theme/M3PaletteContext';
 import {useVegaNavigation} from '../NavigationContext';
 import useDownloadsStore, {DownloadItem} from '../lib/zustand/downloadsStore';
-import {getEffectiveApiBaseUrl} from '../lib/storage';
+import {
+  getEffectiveApiBaseUrl,
+  isStaticOrGitHubPagesHost,
+} from '../lib/storage';
+import {useBackendStatusStore} from '../lib/zustand/backendStatusStore';
 
 export const Downloads: React.FC = () => {
   const colors = useM3Colors();
   const {navigate} = useVegaNavigation();
   const {downloads, removeDownload} = useDownloadsStore();
+  const backendStatus = useBackendStatusStore(state => state.status);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const items: DownloadItem[] = Object.values(downloads).sort(
@@ -128,13 +133,25 @@ export const Downloads: React.FC = () => {
                 ? window.btoa(JSON.stringify(item.headers))
                 : '';
               const apiPrefix = getEffectiveApiBaseUrl();
-              const directDownloadUrl = `${apiPrefix}/api/stream-proxy?url=${encodeURIComponent(
-                item.url,
-              )}${
-                encodedHeaders
-                  ? `&headers=${encodeURIComponent(encodedHeaders)}`
-                  : ''
-              }`;
+              const isStaticHost = isStaticOrGitHubPagesHost();
+              const useDirect =
+                !encodedHeaders &&
+                !item.url.includes('.m3u8') &&
+                !item.url.includes('.mpd') &&
+                ((isStaticHost && !apiPrefix) ||
+                  (isStaticHost &&
+                    (backendStatus === 'unavailable' ||
+                      backendStatus === 'waking' ||
+                      backendStatus === 'connecting')));
+              const directDownloadUrl = useDirect
+                ? item.url
+                : `${apiPrefix}/api/stream-proxy?url=${encodeURIComponent(
+                    item.url,
+                  )}${
+                    encodedHeaders
+                      ? `&headers=${encodeURIComponent(encodedHeaders)}`
+                      : ''
+                  }`;
 
               return (
                 <div

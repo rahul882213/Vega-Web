@@ -21,6 +21,11 @@ import {
   normalizeRemoteBackendUrl,
 } from '../storage';
 import {useWebViewModalStore} from '../zustand/webViewModalStore';
+import {useBackendStatusStore} from '../zustand/backendStatusStore';
+import {
+  notifyBackendWakingDetected,
+  syncBackendHealthOk,
+} from '../services/backendWakeup';
 import type {
   Catalog,
   EpisodeLink,
@@ -39,6 +44,28 @@ let isDiagnosticTestMode = false;
 
 export function setSandboxDiagnosticTestMode(active: boolean): void {
   isDiagnosticTestMode = active;
+}
+
+let lastWafBlockedContext: {
+  url: string;
+  status: number;
+  at: number;
+} | null = null;
+
+export function getRecentProviderWafBlock(maxAgeMs = 45000): {
+  url: string;
+  status: number;
+} | null {
+  if (!lastWafBlockedContext) return null;
+  if (Date.now() - lastWafBlockedContext.at > maxAgeMs) return null;
+  return {
+    url: lastWafBlockedContext.url,
+    status: lastWafBlockedContext.status,
+  };
+}
+
+export function clearRecentProviderWafBlock(): void {
+  lastWafBlockedContext = null;
 }
 
 export const COMMON_HEADERS: Record<string, string> = {
@@ -294,6 +321,8 @@ const CORS_SAFE_DIRECT_HOSTS = [
   'v3-cinemeta.strem.io',
   'cinemeta-catalogs.strem.io',
   'v3-channels.strem.io',
+  'api.gofile.io',
+  'pixeldrain.com',
 ];
 
 function isCorsSafeDirectHost(rawUrl: string): boolean {
@@ -543,9 +572,13 @@ export async function proxyFetch(
     }
   }
 
-  // 1. Fast path for CORS-enabled public hosts (GitHub Raw, JSDelivr, GitHub Pages, TMDB, Cinemeta)
-  if (method === 'GET' && isCorsSafeDirectHost(url) && !storedCookie) {
+  // 1. Fast path for CORS-enabled public hosts (GitHub Raw, JSDelivr, GitHub Pages, TMDB, Cinemeta, Gofile, Pixeldrain)
+  const allowDirectCorsMethod =
+    method === 'GET' ||
+    (method === 'POST' && /^https:\/\/api\.gofile\.io\//i.test(url));
+  if (allowDirectCorsMethod && isCorsSafeDirectHost(url) && !storedCookie) {
     const isZendaUrlsJson =
+      method === 'GET' &&
       /raw\.githubusercontent\.com\/zenda-cross\/vega-providers\//i.test(url) &&
       url.endsWith('/urls.json');
     if (isZendaUrlsJson) {
@@ -578,10 +611,17 @@ export async function proxyFetch(
     );
     try {
       const cleanHeaders = buildBrowserSafeHeaders(headers, true);
+      const directBody: BodyInit | undefined =
+        method === 'POST' && init?.body !== undefined && init?.body !== null
+          ? init.body instanceof Uint8Array
+            ? new Blob([new Uint8Array(init.body)])
+            : String(init.body)
+          : undefined;
       const directRes = await fetch(url, {
-        method: 'GET',
+        method,
         headers:
           Object.keys(cleanHeaders).length > 0 ? cleanHeaders : undefined,
+        body: directBody,
         cache: 'no-store',
         signal: directTimeout.signal,
       });
@@ -621,14 +661,22 @@ export async function proxyFetch(
     settingsStorage.getRemoteBackendUrl(),
     !isStaticHost,
   );
+  const storeBackendStatus = useBackendStatusStore.getState().status;
+
+  const isBackendSleepingOrDownInStore =
+    isStaticHost &&
+    (storeBackendStatus === 'waking' ||
+      storeBackendStatus === 'connecting' ||
+      storeBackendStatus === 'unavailable');
 
   const shouldSkipKnownDeadRemote =
     isStaticHost &&
     Boolean(remoteBackend) &&
-    remoteBackendState.endpoint === remoteBackend &&
-    (remoteBackendState.status === 'suspended' ||
-      remoteBackendState.status === 'unreachable') &&
-    Date.now() - remoteBackendState.checkedAt < BACKEND_FAILURE_COOLDOWN_MS;
+    (isBackendSleepingOrDownInStore ||
+      (remoteBackendState.endpoint === remoteBackend &&
+        (remoteBackendState.status === 'suspended' ||
+          remoteBackendState.status === 'unreachable') &&
+        Date.now() - remoteBackendState.checkedAt < BACKEND_FAILURE_COOLDOWN_MS));
 
   const proxyEndpoints = isStaticHost
     ? remoteBackend && !shouldSkipKnownDeadRemote
@@ -660,8 +708,10 @@ export async function proxyFetch(
     attemptErrors.push('No remote proxy backend configured for static host');
   } else if (shouldSkipKnownDeadRemote) {
     attemptErrors.push(
-      remoteBackendState.message ||
-        `Remote backend (${remoteBackend}) recently returned ${remoteBackendState.status}`,
+      isBackendSleepingOrDownInStore
+        ? `Remote backend is ${storeBackendStatus === 'unavailable' ? 'unavailable' : 'waking up'}; trying direct CORS & fallback relays`
+        : remoteBackendState.message ||
+            `Remote backend (${remoteBackend}) recently returned ${remoteBackendState.status}`,
     );
   }
 
@@ -698,6 +748,7 @@ export async function proxyFetch(
               endpoint: remoteBackend,
               checkedAt: Date.now(),
             };
+            syncBackendHealthOk(remoteBackend);
           }
           const responseHeaders: Record<string, string> = data.headers || {};
           if (responseHeaders['set-cookie']) {
@@ -733,16 +784,21 @@ export async function proxyFetch(
         }
       }
 
-      // Detect unavailable remote backend (HTTP 503)
+      // Detect sleeping / unavailable remote backend (HTTP 503 SnapDeploy wake page or suspended service)
       let errText = '';
       try {
         if (!contentType.includes('application/json')) {
-          errText = (await res.text()).slice(0, 400);
+          errText = (await res.text()).slice(0, 500);
         }
       } catch {
         // Ignore read error
       }
-      const isSuspended = res.status === 503 && /suspend/i.test(errText);
+      const isWakingPage =
+        res.status === 503 &&
+        (/waking up your container/i.test(errText) ||
+          /container is starting up/i.test(errText));
+      const isSuspended =
+        res.status === 503 && (/suspend/i.test(errText) || isWakingPage);
 
       if (
         isRemote &&
@@ -756,18 +812,23 @@ export async function proxyFetch(
           status: isSuspended ? 'suspended' : 'unreachable',
           endpoint: remoteBackend,
           checkedAt: Date.now(),
-          message: isSuspended
-            ? `Remote backend (${remoteBackend}) is suspended (HTTP 503)`
-            : res.status === 405
-              ? `Remote backend (${remoteBackend}) rejected POST /api/proxy with HTTP 405`
-              : `Remote backend (${remoteBackend}) returned HTTP ${res.status}`,
+          message: isWakingPage
+            ? `Remote backend (${remoteBackend}) is waking up (HTTP 503)`
+            : isSuspended
+              ? `Remote backend (${remoteBackend}) is suspended (HTTP 503)`
+              : res.status === 405
+                ? `Remote backend (${remoteBackend}) rejected POST /api/proxy with HTTP 405`
+                : `Remote backend (${remoteBackend}) returned HTTP ${res.status}`,
         };
+        notifyBackendWakingDetected(remoteBackend, isWakingPage);
       }
 
       attemptErrors.push(
-        isSuspended
-          ? `${endpoint} -> HTTP 503 (Service Suspended)`
-          : `${endpoint} -> HTTP ${res.status}`,
+        isWakingPage
+          ? `${endpoint} -> HTTP 503 (Container waking up)`
+          : isSuspended
+            ? `${endpoint} -> HTTP 503 (Service Suspended)`
+            : `${endpoint} -> HTTP ${res.status}`,
       );
       return {skip: true as const};
     } catch (err: any) {
@@ -778,6 +839,7 @@ export async function proxyFetch(
           checkedAt: Date.now(),
           message: `Remote backend (${remoteBackend}) unreachable: ${err?.message || 'network error'}`,
         };
+        notifyBackendWakingDetected(remoteBackend, false);
       }
       throw err;
     } finally {
@@ -1633,6 +1695,11 @@ export function createProviderContext(
         proxied.status === 503 ||
         isWafChallengeHtml(proxied.bodyText)
       ) {
+        lastWafBlockedContext = {
+          url: sanitizeUrlForLog(proxied.url || url),
+          status: proxied.status || 403,
+          at: Date.now(),
+        };
         throw new Error(
           `Cloudflare verification challenge (HTTP ${proxied.status || 403}) blocked the proxy server IP for ${sanitizeUrlForLog(proxied.url || url)}.`,
         );

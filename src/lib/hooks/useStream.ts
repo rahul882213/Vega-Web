@@ -4,7 +4,10 @@ import {EpisodeLink, Stream} from '../providers/types';
 import {providerManager} from '../services/ProviderManager';
 import {settingsStorage} from '../storage';
 import {showAppDialog} from '../zustand/appDialogStore';
-import {createLinkedTimeoutSignal} from '../sandbox/sandboxRuntime';
+import {
+  clearRecentProviderWafBlock,
+  createLinkedTimeoutSignal,
+} from '../sandbox/sandboxRuntime';
 import {
   debugLogFailure,
   debugLogStart,
@@ -39,6 +42,24 @@ export function isLikelyWebpageUrl(rawUrl: string): boolean {
   if (!lower) return true;
   if (lower.includes('/how2download')) return true;
   if (lower.includes('#dl')) return true;
+  if (
+    /\.(mp4|mkv|m3u8|mpd|webm)(\?|$)/i.test(lower) ||
+    lower.includes('video-downloads.googleusercontent.com') ||
+    lower.includes('pixeldrain.com/api/file/')
+  ) {
+    return false;
+  }
+  if (
+    lower.includes('fastdlserver.site') ||
+    lower.includes('fxlinks.') ||
+    lower.includes('linksmod.top') ||
+    lower.includes('gdflix.') ||
+    lower.includes('hubcloud.') ||
+    lower.includes('vcloud.') ||
+    lower.includes('transfer.it/')
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -185,6 +206,7 @@ export const useStream = ({
         {provider: effectiveProvider, type: routeParams?.type},
       );
 
+      clearRecentProviderWafBlock();
       let rawData: Stream[];
       try {
         rawData = await providerManager.getStream({

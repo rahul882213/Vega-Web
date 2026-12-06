@@ -50,7 +50,16 @@ import {
 } from '../lib/storage';
 import {EpisodeLink, Stream} from '../lib/providers/types';
 import {QualityOption} from '../components/PlayerSourceMenu';
-import {getCookiesForUrl, proxyFetch} from '../lib/sandbox/sandboxRuntime';
+import {
+  getCookiesForUrl,
+  getRecentProviderWafBlock,
+  proxyFetch,
+} from '../lib/sandbox/sandboxRuntime';
+import {useBackendStatusStore} from '../lib/zustand/backendStatusStore';
+import {
+  retryBackendConnection,
+  syncBackendHealthOk,
+} from '../lib/services/backendWakeup';
 
 interface AudioTrackItem {
   id: number;
@@ -243,6 +252,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
   const [playbackError, setPlaybackError] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
+  const backendStatus = useBackendStatusStore(state => state.status);
   const remoteBackendBase = settingsStorage.getRemoteBackendUrl();
   const isRemoteTranscodeHost =
     typeof window !== 'undefined' && isStaticOrGitHubPagesHost();
@@ -438,8 +448,19 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     return 0;
   }, [probedDuration, rawVideoDuration, isUsingTranscodeEngine, transcodeOffset]);
 
-  // Fast-check backend FFmpeg capability on mount so MKV/incompatible streams never false-start in Direct mode
+  // Fast-check backend FFmpeg capability cleanly using backendStatusStore so sleeping/unavailable remote backends do not stall playback
   useEffect(() => {
+    if (
+      isRemoteTranscodeHost &&
+      (backendStatus === 'waking' ||
+        backendStatus === 'connecting' ||
+        backendStatus === 'unavailable')
+    ) {
+      setProbeAvailable(false);
+      setTranscodeAvailable(false);
+      return;
+    }
+
     let cancelled = false;
     const candidates = isRemoteTranscodeHost
       ? remoteBackendBase
@@ -451,11 +472,20 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     (async () => {
       let bestProbe = false;
       for (const base of candidates) {
+        const controller = new AbortController();
+        const timer = window.setTimeout(() => controller.abort(), 5000);
         try {
-          const r = await fetch(`${base}/api/health`);
-          if (r.ok) {
+          const r = await fetch(`${base}/api/health`, {signal: controller.signal});
+          const ct = (r.headers.get('content-type') || '').toLowerCase();
+          if (r.ok && ct.includes('application/json')) {
             const info = await r.json();
             if (cancelled) return;
+            syncBackendHealthOk(base, {
+              ffmpegAvailable: info?.ffmpegAvailable !== false,
+              ffprobeAvailable: info?.ffprobeAvailable !== false,
+              service: info?.service,
+              runtime: info?.runtime,
+            });
             if (info?.ffprobeAvailable !== false) {
               bestProbe = true;
               setProbeAvailable(true);
@@ -471,6 +501,8 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
           }
         } catch {
           // Try next backend candidate
+        } finally {
+          window.clearTimeout(timer);
         }
       }
       if (!cancelled) {
@@ -481,7 +513,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     return () => {
       cancelled = true;
     };
-  }, [isRemoteTranscodeHost, remoteBackendBase]);
+  }, [isRemoteTranscodeHost, remoteBackendBase, backendStatus]);
 
   // Reset per-stream state and probe stream metadata via ffprobe
   useEffect(() => {
@@ -505,8 +537,28 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     setSelectedSubtitleId('off');
     setBaseVttText(null);
     setActiveVttBlobUrl(null);
-    setUseRemoteProxyFallback(isRemoteTranscodeHost);
-    setUseRawUrlFallback(false);
+
+    const isMkvContainer =
+      selectedStream?.type?.toLowerCase() === 'mkv' ||
+      rawLink.toLowerCase().includes('.mkv');
+    const isRemoteUnavailable =
+      isRemoteTranscodeHost &&
+      (backendStatus === 'unavailable' ||
+        backendStatus === 'waking' ||
+        backendStatus === 'connecting' ||
+        !remoteBackendBase);
+    const shouldStartDirectRaw =
+      !rawLink.startsWith('blob:') &&
+      !rawLink.startsWith('/api/') &&
+      (isRemoteUnavailable ||
+        (isRemoteTranscodeHost &&
+          !encodedStreamHeaders &&
+          !isHlsStream &&
+          !isDashStream &&
+          !isMkvContainer));
+
+    setUseRemoteProxyFallback(isRemoteTranscodeHost && !shouldStartDirectRaw);
+    setUseRawUrlFallback(shouldStartDirectRaw);
 
     // Check saved resume position
     const savedResumePos =
@@ -514,16 +566,13 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
         ? cacheStorage.getObject<number>(`resume_${activeEpisode.link}`) || 0
         : 0;
 
-    const isMkvContainer =
-      selectedStream?.type?.toLowerCase() === 'mkv' ||
-      rawLink.toLowerCase().includes('.mkv');
-
     const initialMode: DecoderMode =
       transcodeAvailable === true &&
       isMkvContainer &&
       !isHlsStream &&
       !isDashStream &&
-      !isLocalBlob
+      !isLocalBlob &&
+      !isRemoteUnavailable
         ? 'hw'
         : 'direct';
     const initialResumeFloor = savedResumePos > 5 ? Math.floor(savedResumePos) : 0;
@@ -536,7 +585,8 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
       rawLink.startsWith('blob:') ||
       isHlsStream ||
       isDashStream ||
-      probeAvailable === false
+      probeAvailable === false ||
+      isRemoteUnavailable
     ) {
       setIsProbePending(false);
       return;
@@ -2062,6 +2112,20 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
               return;
             }
             if (
+              useRawUrlFallback &&
+              !isLocalBlob &&
+              !tried.has('proxy-after-raw') &&
+              (!isRemoteTranscodeHost ||
+                (Boolean(remoteBackendBase) && backendStatus === 'connected'))
+            ) {
+              tried.add('proxy-after-raw');
+              if (isRemoteTranscodeHost) {
+                setUseRemoteProxyFallback(true);
+              }
+              setUseRawUrlFallback(false);
+              return;
+            }
+            if (
               !useRawUrlFallback &&
               !isLocalBlob &&
               !tried.has('raw')
@@ -2082,22 +2146,24 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
           const failedStreamLink = selectedStream?.link;
           const diagUrl =
             lastProxyErrorUrlRef.current || resolvedVideoUrl;
+          const recentWafBlock = getRecentProviderWafBlock();
           const switched = switchToNextStream();
           if (!switched) {
             const codecOrContainerUnsupported =
               isMkvContainer &&
               transcodeAvailable === false &&
               (mediaErrCode === 3 || mediaErrCode === 4);
-            setPlaybackError(
-              lastProxyDiagnosticRef.current ||
-                (isWebpageCandidate
-                  ? 'This server links to an HTML download/instruction page instead of a direct video stream. Switch server or open externally.'
+            const fallbackWafMsg =
+              isWebpageCandidate && recentWafBlock
+                ? `Cloudflare verification challenge (HTTP ${recentWafBlock.status}) blocked the proxy server IP while resolving streams from ${recentWafBlock.url}. Open the source link directly in your browser (uses your device IP), switch server, or open in Vega Android.`
+                : isWebpageCandidate
+                  ? 'This server links to an HTML download/locker page instead of a direct video stream. Open the source link directly in your browser, switch server, or open externally.'
                   : codecOrContainerUnsupported
-                    ? 'This .mkv video or its audio/video codec (e.g., HEVC/AC3/EAC3) is not supported natively in this browser and server-side FFmpeg transcoding is unavailable on Netlify Functions. Try an HLS/MP4 server, configure a self-hosted FFmpeg backend in Settings, or open in Vega Android / External Player.'
-                    : 'Stream failed to load or format is unsupported. Try switching server or opening in an external player.'),
-            );
+                    ? 'This .mkv video or its audio/video codec (e.g., HEVC/AC3/EAC3) is not supported natively in this browser and server-side FFmpeg transcoding is unavailable on the active backend. Try an HLS/MP4 server, configure a live FFmpeg backend in Settings, or open in Vega Android / External Player.'
+                    : 'Stream failed to load or format is unsupported. Try switching server or opening in an external player.';
+            setPlaybackError(lastProxyDiagnosticRef.current || fallbackWafMsg);
             setIsBuffering(false);
-            if (diagUrl && !lastProxyDiagnosticRef.current) {
+            if (diagUrl && diagUrl.includes('/api/stream-proxy') && !lastProxyDiagnosticRef.current) {
               void inspectProxyFailure(diagUrl, failedStreamLink, true);
             }
           }
@@ -2228,6 +2294,32 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
                   onClick={() => openSettingsTab('external')}
                   className="px-4 py-2 rounded-full text-xs font-semibold bg-[#292929] text-white cursor-pointer">
                   External Player
+                </button>
+              )}
+              {selectedStream?.link &&
+                /^https?:\/\//i.test(selectedStream.link) &&
+                (isLikelyWebpageUrl(selectedStream.link) ||
+                  selectedStream.type?.toLowerCase() === 'iframe' ||
+                  lastProxyBlockedReasonRef.current === 'cloudflare-challenge' ||
+                  Boolean(getRecentProviderWafBlock())) && (
+                  <a
+                    href={selectedStream.link}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-4 py-2 rounded-full text-xs font-semibold bg-[#292929] hover:bg-[#333333] text-white inline-flex items-center gap-1.5">
+                    <ExternalLink size={13} />
+                    <span>Open Source in Browser</span>
+                  </a>
+                )}
+              {isRemoteTranscodeHost && backendStatus === 'unavailable' && (
+                <button
+                  onClick={async () => {
+                    await retryBackendConnection();
+                    setPlaybackError(null);
+                    refetchStreams();
+                  }}
+                  className="px-4 py-2 rounded-full text-xs font-semibold bg-[#292929] text-white cursor-pointer">
+                  Wake Backend
                 </button>
               )}
               <button

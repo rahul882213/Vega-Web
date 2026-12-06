@@ -3,6 +3,10 @@ import {Home, Search, Bookmark, Download, Settings} from 'lucide-react';
 import {useM3Colors} from '../theme/M3PaletteContext';
 import {useVegaNavigation, TabKey} from '../NavigationContext';
 import useNavigationPreferencesStore from '../lib/zustand/navigationPreferencesStore';
+import {
+  useBackendStatusStore,
+  getBackendStatusLabel,
+} from '../lib/zustand/backendStatusStore';
 import {settingsStorage} from '../lib/storage';
 
 interface TabItem {
@@ -25,7 +29,18 @@ export const StreamingTabBar: React.FC = () => {
   const hideDownloadsTab = useNavigationPreferencesStore(
     state => state.hideDownloadsTab,
   );
+  const backendStatus = useBackendStatusStore(state => state.status);
   const showLabels = settingsStorage.showTabBarLabels();
+
+  const statusDotColor =
+    backendStatus === 'connected'
+      ? '#22c55e'
+      : backendStatus === 'waking' || backendStatus === 'connecting'
+        ? '#f59e0b'
+        : backendStatus === 'unavailable'
+          ? colors.error
+          : null;
+  const statusTooltip = `Backend: ${getBackendStatusLabel(backendStatus)}`;
 
   const visibleTabs = ALL_TABS.filter(
     t => !(hideDownloadsTab && t.key === 'Downloads'),
@@ -48,12 +63,13 @@ export const StreamingTabBar: React.FC = () => {
               <button
                 key={tab.key}
                 onClick={() => setActiveTab(tab.key)}
+                title={tab.key === 'Settings' ? statusTooltip : tab.label}
                 className="flex flex-col items-center justify-center w-full py-2 rounded-2xl transition-colors cursor-pointer group"
                 style={{
                   color: isFocused ? colors.onSecondaryContainer : colors.onSurfaceVariant,
                 }}>
                 <div
-                  className="flex items-center justify-center w-14 h-8 rounded-full transition-all"
+                  className="relative flex items-center justify-center w-14 h-8 rounded-full transition-all"
                   style={{
                     backgroundColor: isFocused
                       ? colors.secondaryContainer
@@ -63,6 +79,16 @@ export const StreamingTabBar: React.FC = () => {
                     size={20}
                     strokeWidth={isFocused ? 2.4 : 1.9}
                   />
+                  {tab.key === 'Settings' && statusDotColor && (
+                    <span
+                      className={`absolute top-1 right-3 w-2 h-2 rounded-full ${
+                        backendStatus === 'waking' || backendStatus === 'connecting'
+                          ? 'animate-pulse'
+                          : ''
+                      }`}
+                      style={{backgroundColor: statusDotColor}}
+                    />
+                  )}
                 </div>
                 {showLabels && (
                   <span
@@ -94,9 +120,10 @@ export const StreamingTabBar: React.FC = () => {
             <button
               key={tab.key}
               onClick={() => setActiveTab(tab.key)}
+              title={tab.key === 'Settings' ? statusTooltip : tab.label}
               className="flex flex-col items-center justify-center flex-1 py-1 cursor-pointer">
               <div
-                className="flex items-center justify-center w-16 h-8 rounded-full transition-all"
+                className="relative flex items-center justify-center w-16 h-8 rounded-full transition-all"
                 style={{
                   backgroundColor: isFocused
                     ? colors.secondaryContainer
@@ -106,6 +133,16 @@ export const StreamingTabBar: React.FC = () => {
                     : colors.onSurfaceVariant,
                 }}>
                 <Icon size={20} strokeWidth={isFocused ? 2.4 : 1.9} />
+                {tab.key === 'Settings' && statusDotColor && (
+                  <span
+                    className={`absolute top-1 right-4 w-2 h-2 rounded-full ${
+                      backendStatus === 'waking' || backendStatus === 'connecting'
+                        ? 'animate-pulse'
+                        : ''
+                    }`}
+                    style={{backgroundColor: statusDotColor}}
+                  />
+                )}
               </div>
               {showLabels && (
                 <span

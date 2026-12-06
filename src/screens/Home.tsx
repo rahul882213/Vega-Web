@@ -12,6 +12,11 @@ import {Slider} from '../components/Slider';
 import {Tutorial} from '../components/Tutorial';
 import {getRemoteBackendDiagnosticState} from '../lib/sandbox/sandboxRuntime';
 import {isStaticOrGitHubPagesHost} from '../lib/storage';
+import {
+  useBackendStatusStore,
+  getBackendStatusLabel,
+} from '../lib/zustand/backendStatusStore';
+import {retryBackendConnection} from '../lib/services/backendWakeup';
 
 export const Home: React.FC = () => {
   const colors = useM3Colors();
@@ -21,6 +26,10 @@ export const Home: React.FC = () => {
   const showContinueWatching = useNavigationPreferencesStore(
     state => state.showContinueWatching,
   );
+  const backendStatus = useBackendStatusStore(state => state.status);
+  const backendEndpoint = useBackendStatusStore(state => state.endpoint);
+  const backendAttempt = useBackendStatusStore(state => state.attempt);
+  const backendMaxAttempts = useBackendStatusStore(state => state.maxAttempts);
 
   const hasInstalledProviders =
     installedProviders && installedProviders.length > 0 && !!provider?.value;
@@ -41,6 +50,19 @@ export const Home: React.FC = () => {
   useEffect(() => {
     setHeroes(heroPosts, provider.value);
   }, [heroPosts, provider.value, setHeroes]);
+
+  // Automatically refetch active home catalog once backend transitions to connected if sections had failed while waking
+  useEffect(() => {
+    if (
+      backendStatus === 'connected' &&
+      hasInstalledProviders &&
+      (error ||
+        (sections.length > 0 &&
+          sections.every(s => !s.isLoading && Boolean(s.error) && s.posts.length === 0)))
+    ) {
+      void refetch();
+    }
+  }, [backendStatus]);
 
   if (!hasInstalledProviders) {
     return <Tutorial />;
@@ -67,10 +89,17 @@ export const Home: React.FC = () => {
 
   const showStaticBackendBanner =
     Boolean(staticHostBackend) &&
-    (staticHostBackend!.status === 'unconfigured' ||
-      staticHostBackend!.status === 'suspended' ||
-      staticHostBackend!.status === 'unreachable') &&
+    (backendStatus === 'unavailable' ||
+      staticHostBackend!.status === 'unconfigured') &&
     (allSectionsFailed || Boolean(error));
+
+  const backendStatusLabel = getBackendStatusLabel(backendStatus);
+  const statusColor =
+    backendStatus === 'connected'
+      ? '#22c55e'
+      : backendStatus === 'waking' || backendStatus === 'connecting'
+        ? '#f59e0b'
+        : colors.error;
 
   return (
     <div
@@ -78,9 +107,9 @@ export const Home: React.FC = () => {
       style={{backgroundColor: colors.background}}>
       <Hero isLoading={isHeroLoading} />
 
-      {/* Active Provider Pill & Refresh Button */}
-      <div className="px-4 pt-2 flex items-center justify-between">
-        <div className="flex items-center gap-2">
+      {/* Active Provider Pill, Backend Status & Refresh Button */}
+      <div className="px-4 pt-2 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <span
             className="text-xs font-medium px-2.5 py-1 rounded-full border"
             style={{
@@ -93,6 +122,46 @@ export const Home: React.FC = () => {
               {provider.display_name}
             </strong>
           </span>
+
+          {(Boolean(backendEndpoint) || isStaticOrGitHubPagesHost() || backendStatus !== 'connected') &&
+            backendStatus !== 'idle' && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (backendStatus === 'unavailable') {
+                    void retryBackendConnection();
+                  } else {
+                    setActiveTab('Settings');
+                  }
+                }}
+                title={
+                  backendStatus === 'unavailable'
+                    ? 'Click to retry backend connection'
+                    : 'View backend settings'
+                }
+                className="text-[11px] font-medium px-2.5 py-1 rounded-full border inline-flex items-center gap-1.5 cursor-pointer hover:bg-white/5 transition-colors"
+                style={{
+                  backgroundColor: colors.surfaceContainerLow,
+                  borderColor: colors.outlineVariant,
+                  color: colors.onSurfaceVariant,
+                }}>
+                <span
+                  className={`w-2 h-2 rounded-full shrink-0 ${
+                    backendStatus === 'waking' || backendStatus === 'connecting'
+                      ? 'animate-pulse'
+                      : ''
+                  }`}
+                  style={{backgroundColor: statusColor}}
+                />
+                <span>
+                  Backend: {backendStatusLabel}
+                  {(backendStatus === 'waking' || backendStatus === 'connecting') &&
+                  backendMaxAttempts > 1
+                    ? ` (${backendAttempt}/${backendMaxAttempts})`
+                    : ''}
+                </span>
+              </button>
+            )}
         </div>
 
         <button
@@ -129,16 +198,14 @@ export const Home: React.FC = () => {
               <p
                 className="text-xs font-semibold"
                 style={{color: colors.onSurface}}>
-                {staticHostBackend?.status === 'suspended'
-                  ? 'Remote proxy backend is currently suspended (HTTP 503)'
-                  : staticHostBackend?.status === 'unconfigured'
-                    ? 'Remote proxy backend required for this provider'
-                    : 'Remote proxy backend is unreachable'}
+                {staticHostBackend?.status === 'unconfigured'
+                  ? 'Remote proxy backend required for this provider'
+                  : 'Remote proxy backend is currently unavailable'}
               </p>
               <p
                 className="text-[11px] mt-0.5"
                 style={{color: colors.onSurfaceVariant}}>
-                Static hosting cannot bypass CORS directly for scraping providers. Configure a live backend URL in Settings or try a CORS-friendly provider like AutoEmbed.
+                Continue Watching, Library, navigation, and CORS-capable sources keep working directly. For providers requiring server proxying, retry the backend connection or switch to a CORS-friendly provider like AutoEmbed.
               </p>
             </div>
           </div>
@@ -153,7 +220,10 @@ export const Home: React.FC = () => {
               Backend Settings
             </button>
             <button
-              onClick={() => refetch()}
+              onClick={async () => {
+                await retryBackendConnection();
+                await refetch();
+              }}
               className="px-3 py-1.5 rounded-full text-xs font-semibold border cursor-pointer"
               style={{
                 borderColor: colors.outlineVariant,

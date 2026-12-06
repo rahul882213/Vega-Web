@@ -38,6 +38,15 @@ import {
 } from '../lib/storage';
 import {showAppDialog} from '../lib/zustand/appDialogStore';
 import {resetRemoteBackendDiagnosticState} from '../lib/sandbox/sandboxRuntime';
+import {
+  useBackendStatusStore,
+  getBackendStatusLabel,
+} from '../lib/zustand/backendStatusStore';
+import {
+  retryBackendConnection,
+  syncBackendHealthOk,
+  notifyBackendWakingDetected,
+} from '../lib/services/backendWakeup';
 
 export const Settings: React.FC = () => {
   const colors = useM3Colors();
@@ -45,6 +54,9 @@ export const Settings: React.FC = () => {
   const {provider, setProvider, installedProviders} = useContentStore();
   const {watchList} = useWatchListStore();
   const {items: continueWatchingItems} = useContinueWatchingStore();
+  const backendStatus = useBackendStatusStore(state => state.status);
+  const backendAttempt = useBackendStatusStore(state => state.attempt);
+  const backendMaxAttempts = useBackendStatusStore(state => state.maxAttempts);
   const backupInputRef = useRef<HTMLInputElement>(null);
 
   const [githubOwner, setGithubOwner] = useState('rahul882213');
@@ -196,14 +208,20 @@ export const Settings: React.FC = () => {
         error?: string;
       }>(res);
       if (!parsedHealth.ok) {
+        const isWakingHtml =
+          parsedHealth.status === 503 ||
+          parsedHealth.htmlTitle.toLowerCase().includes('waking up');
+        if (isWakingHtml) {
+          notifyBackendWakingDetected(baseTarget, true);
+        }
         const detail =
           parsedHealth.status === 503
-            ? 'Remote backend service is temporarily unavailable (HTTP 503).'
+            ? 'Remote backend container is currently waking up (HTTP 503). Automatic wake-up has been triggered in the background.'
             : parsedHealth.isHtml
               ? `Backend returned HTML (${parsedHealth.htmlTitle || `HTTP ${parsedHealth.status}`}) instead of JSON.`
               : parsedHealth.data?.error || `Backend returned HTTP ${parsedHealth.status}.`;
         showAppDialog({
-          title: 'Backend Unavailable',
+          title: isWakingHtml ? 'Backend Waking Up' : 'Backend Unavailable',
           message: detail,
           variant: 'warning',
         });
@@ -242,6 +260,12 @@ export const Settings: React.FC = () => {
       }
 
       resetRemoteBackendDiagnosticState();
+      syncBackendHealthOk(baseTarget, {
+        ffmpegAvailable: healthData?.ffmpegAvailable !== false,
+        ffprobeAvailable: (healthData as any)?.ffprobeAvailable !== false,
+        service: (healthData as any)?.service,
+        runtime: healthData?.runtime,
+      });
       const runtimeLabel = healthData?.runtime || 'server';
       const ffmpegLabel = healthData?.ffmpegAvailable ? 'FFmpeg ready' : 'Direct/HLS/DASH mode';
       showAppDialog({
@@ -756,7 +780,7 @@ export const Settings: React.FC = () => {
               backgroundColor: colors.surfaceContainerLow,
               borderColor: colors.outlineVariant,
             }}>
-            <div className="flex items-start justify-between gap-3">
+            <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="flex items-center gap-3">
                 <Server size={19} style={{color: colors.primary}} />
                 <div>
@@ -775,6 +799,50 @@ export const Settings: React.FC = () => {
                         : `Active backend: Same-origin /api (${typeof window !== 'undefined' ? window.location.origin : ''}) · Optionally set a SnapDeploy backend URL (e.g. https://vega-web-5c365.containers.snapdeploy.app)`}
                   </p>
                 </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <span
+                  className="text-[11px] font-semibold px-2.5 py-1 rounded-full border inline-flex items-center gap-1.5"
+                  style={{
+                    backgroundColor: colors.surfaceContainerHigh,
+                    borderColor: colors.outlineVariant,
+                    color: colors.onSurface,
+                  }}>
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      backendStatus === 'waking' || backendStatus === 'connecting'
+                        ? 'animate-pulse'
+                        : ''
+                    }`}
+                    style={{
+                      backgroundColor:
+                        backendStatus === 'connected'
+                          ? '#22c55e'
+                          : backendStatus === 'waking' || backendStatus === 'connecting'
+                            ? '#f59e0b'
+                            : colors.error,
+                    }}
+                  />
+                  <span>
+                    {getBackendStatusLabel(backendStatus)}
+                    {(backendStatus === 'waking' || backendStatus === 'connecting') &&
+                    backendMaxAttempts > 1
+                      ? ` (${backendAttempt}/${backendMaxAttempts})`
+                      : ''}
+                  </span>
+                </span>
+                {backendStatus === 'unavailable' && (
+                  <button
+                    type="button"
+                    onClick={() => void retryBackendConnection()}
+                    className="px-2.5 py-1 rounded-full text-[11px] font-bold cursor-pointer"
+                    style={{
+                      backgroundColor: colors.secondaryContainer,
+                      color: colors.onSecondaryContainer,
+                    }}>
+                    Wake / Retry
+                  </button>
+                )}
               </div>
             </div>
 
@@ -831,6 +899,7 @@ export const Settings: React.FC = () => {
                     }
                     await clearCachedBaseUrls();
                     resetRemoteBackendDiagnosticState();
+                    void retryBackendConnection();
                     const updated = settingsStorage.getRemoteBackendUrl();
                     setRemoteBackendUrlState(updated);
                     showAppDialog({
@@ -864,6 +933,7 @@ export const Settings: React.FC = () => {
                     settingsStorage.clearRemoteBackendUrl();
                     await clearCachedBaseUrls();
                     resetRemoteBackendDiagnosticState();
+                    void retryBackendConnection();
                     const defaultUrl = getDefaultRemoteBackendUrl();
                     setRemoteBackendUrlState(defaultUrl);
                     showAppDialog({

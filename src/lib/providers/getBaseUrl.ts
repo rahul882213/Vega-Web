@@ -6,6 +6,7 @@ import {
   normalizeRemoteBackendUrl,
   settingsStorage,
 } from '../storage';
+import {useBackendStatusStore} from '../zustand/backendStatusStore';
 import {debugLogFailure, debugLogStart, debugLogSuccess} from '../debugLogger';
 
 const EXPIRE_TIME = 60 * 60 * 1000;
@@ -93,6 +94,15 @@ async function resolvePortalUrlViaProxy(
   pattern: RegExp,
   fallbackUrl: string,
 ): Promise<string> {
+  const backendStatus = useBackendStatusStore.getState().status;
+  if (
+    isStaticOrGitHubPagesHost() &&
+    (backendStatus === 'waking' ||
+      backendStatus === 'connecting' ||
+      backendStatus === 'unavailable')
+  ) {
+    return fallbackUrl;
+  }
   const proxyEndpoint = getProxyEndpoint();
   if (!proxyEndpoint) {
     return fallbackUrl;
@@ -508,13 +518,35 @@ export const getBaseUrl = async (
       }
     }
 
-    // 2. Try backend /api/base-url endpoint (only if same-origin server or valid remote backend URL exists)
+    // 2. On static hosts (or whenever backend is waking/unavailable), resolve directly in browser first via CORS-open GitHub urls.json
+    const backendStatus = useBackendStatusStore.getState().status;
+    const preferDirectFirst =
+      isStaticOrGitHubPagesHost() ||
+      (backendStatus !== 'idle' && backendStatus !== 'connected');
+
+    if (preferDirectFirst) {
+      const directMap = await getEnrichedUrlsMap();
+      const directEntry = findUrlEntry(directMap, providerValue);
+      if (directEntry?.url && typeof directEntry.url === 'string') {
+        cacheStorageService.setString(cacheKey, directEntry.url);
+        cacheStorageService.setObject(timeKey, Date.now());
+        debugLogSuccess('getBaseUrl:enrichedDirect', providerValue, startedAt);
+        return directEntry.url;
+      }
+    }
+
+    // 3. Try backend /api/base-url endpoint when available and connected (or same-origin)
     const apiPrefix = normalizeRemoteBackendUrl(
       getEffectiveApiBaseUrl(),
       !isStaticOrGitHubPagesHost(),
     );
-    const canCallApiBaseUrl = !isStaticOrGitHubPagesHost() || Boolean(apiPrefix);
-    if (canCallApiBaseUrl) {
+    const remoteReadyOrUnknown =
+      !isStaticOrGitHubPagesHost() ||
+      (Boolean(apiPrefix) &&
+        backendStatus !== 'waking' &&
+        backendStatus !== 'connecting' &&
+        backendStatus !== 'unavailable');
+    if (remoteReadyOrUnknown) {
       try {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 5000);
@@ -541,15 +573,17 @@ export const getBaseUrl = async (
       }
     }
 
-    // 3. Fallback: Fetch & enrich Zenda urls.json directly in browser
-    const map = await getEnrichedUrlsMap();
-    const entry = findUrlEntry(map, providerValue);
+    // 4. Fallback: Fetch & enrich Zenda urls.json directly in browser
+    if (!preferDirectFirst) {
+      const map = await getEnrichedUrlsMap();
+      const entry = findUrlEntry(map, providerValue);
 
-    if (entry?.url && typeof entry.url === 'string') {
-      cacheStorageService.setString(cacheKey, entry.url);
-      cacheStorageService.setObject(timeKey, Date.now());
-      debugLogSuccess('getBaseUrl:enriched', providerValue, startedAt);
-      return entry.url;
+      if (entry?.url && typeof entry.url === 'string') {
+        cacheStorageService.setString(cacheKey, entry.url);
+        cacheStorageService.setObject(timeKey, Date.now());
+        debugLogSuccess('getBaseUrl:enriched', providerValue, startedAt);
+        return entry.url;
+      }
     }
 
     debugLogFailure(

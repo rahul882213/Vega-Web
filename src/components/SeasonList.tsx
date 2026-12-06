@@ -14,9 +14,15 @@ import {EpisodeLink, Link} from '../lib/providers/types';
 import {useM3Colors} from '../theme/M3PaletteContext';
 import {useVegaNavigation} from '../NavigationContext';
 import {providerManager} from '../lib/services/ProviderManager';
-import {mainStorage, cacheStorage, getEffectiveApiBaseUrl} from '../lib/storage';
+import {
+  mainStorage,
+  cacheStorage,
+  getEffectiveApiBaseUrl,
+  isStaticOrGitHubPagesHost,
+} from '../lib/storage';
 import useContinueWatchingStore from '../lib/zustand/continueWatchingStore';
 import useDownloadsStore from '../lib/zustand/downloadsStore';
+import {useBackendStatusStore} from '../lib/zustand/backendStatusStore';
 import {showAppDialog} from '../lib/zustand/appDialogStore';
 import {
   debugLogFailure,
@@ -317,19 +323,33 @@ export const SeasonList: React.FC<SeasonListProps> = ({
         quality: chosen.quality,
       });
 
-      // Trigger browser download via proxy if direct video, or save in Downloads tab
+      // Trigger browser download via proxy when needed, or directly when headerless & backend is unavailable
       const encodedHeaders = chosen.headers
         ? window.btoa(JSON.stringify(chosen.headers))
         : '';
       const apiPrefix = getEffectiveApiBaseUrl();
+      const backendStatus = useBackendStatusStore.getState().status;
+      const isStaticHost = isStaticOrGitHubPagesHost();
+      const shouldDirectDownload =
+        !encodedHeaders &&
+        !chosen.link.includes('.m3u8') &&
+        !chosen.link.includes('.mpd') &&
+        ((isStaticHost && !apiPrefix) ||
+          (isStaticHost &&
+            (backendStatus === 'unavailable' ||
+              backendStatus === 'waking' ||
+              backendStatus === 'connecting')));
       const proxyUrl = `${apiPrefix}/api/stream-proxy?url=${encodeURIComponent(chosen.link)}${
         encodedHeaders ? `&headers=${encodeURIComponent(encodedHeaders)}` : ''
       }`;
+      const downloadTargetUrl = shouldDirectDownload ? chosen.link : proxyUrl;
 
-      if (!chosen.link.includes('.m3u8')) {
+      if (!chosen.link.includes('.m3u8') && !chosen.link.includes('.mpd')) {
         const a = document.createElement('a');
-        a.href = proxyUrl;
+        a.href = downloadTargetUrl;
         a.download = `${metaTitle} - ${ep.title}.mp4`;
+        a.target = '_blank';
+        a.rel = 'noopener noreferrer';
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);

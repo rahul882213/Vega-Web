@@ -30,6 +30,7 @@ import {
   ProviderExtension,
 } from './lib/storage/extensionStorage';
 import useContentStore from './lib/zustand/contentStore';
+import {wakeBackendOnStartup} from './lib/services/backendWakeup';
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -49,6 +50,8 @@ const VegaShell: React.FC = () => {
   const {setInstalledProviders, setAvailableProviders} = useContentStore();
 
   useEffect(() => {
+    void wakeBackendOnStartup();
+
     const initializeExtensions = async () => {
       try {
         await extensionManager.initialize();

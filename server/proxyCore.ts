@@ -422,6 +422,7 @@ const STALE_URL_HOSTS = [
   'cinevood.plus',
   'one.1cinevood.baby',
   'one.cinevood.business',
+  'cinevood.college',
   'animesalt.cx',
   'moviesleech.club',
   'world4ufree.vu',
@@ -430,8 +431,8 @@ const STALE_URL_HOSTS = [
 ];
 
 const FALLBACK_LIVE_MIRRORS: Record<string, BaseUrlEntry> = {
-  '1cinevood': {name: 'cinewood', url: 'https://cinevood.college'},
-  cinewood: {name: 'cinewood', url: 'https://cinevood.college'},
+  '1cinevood': {name: 'cinewood', url: 'https://proxy01.cvproxy.workers.dev'},
+  cinewood: {name: 'cinewood', url: 'https://proxy01.cvproxy.workers.dev'},
   w4u: {name: 'world4ufree', url: 'https://new2.world4ufree.watch'},
   movielinkbd: {name: 'movielinkbd', url: 'https://y85rfw.movielinkbd.at'},
   movielinkdb: {name: 'movielinkbd', url: 'https://y85rfw.movielinkbd.at'},
@@ -526,7 +527,7 @@ export function buildCorsHeaders(
       String(requestedHeaders || '').trim() ||
       'Content-Type, Authorization, X-Requested-With, Accept, Range, Cache-Control, Pragma',
     'Access-Control-Expose-Headers':
-      'Content-Length, Content-Range, Accept-Ranges, Content-Type, X-Video-Duration, X-Video-Codec, X-Proxy-Blocked-Reason',
+      'Content-Length, Content-Range, Accept-Ranges, Content-Type, X-Video-Duration, X-Video-Codec, X-Proxy-Blocked-Reason, X-Proxy-Range-Ignored',
     'Access-Control-Max-Age': '86400',
   };
 
@@ -2405,11 +2406,30 @@ function peekFirstStreamChunk(
 }> {
   return new Promise((resolve, reject) => {
     let settled = false;
+    let streamEndedAfterFirstChunk = false;
+    let streamErrorAfterFirstChunk: Error | null = null;
+    let wrappedPt: PassThrough | null = null;
+
+    const onLateEnd = () => {
+      streamEndedAfterFirstChunk = true;
+      if (wrappedPt && !wrappedPt.writableEnded) {
+        wrappedPt.end();
+      }
+    };
+    const onLateError = (err: Error) => {
+      streamErrorAfterFirstChunk = err;
+      if (wrappedPt && !wrappedPt.destroyed) {
+        wrappedPt.destroy(err);
+      }
+    };
+
     const onData = (chunk: Buffer | Uint8Array | string) => {
       if (settled) return;
       settled = true;
       cleanupListeners();
       (stream as any).pause?.();
+      stream.once('end', onLateEnd);
+      stream.once('error', onLateError);
       const firstBuf = Buffer.isBuffer(chunk)
         ? chunk
         : Buffer.from(chunk as any);
@@ -2418,7 +2438,18 @@ function peekFirstStreamChunk(
         ended: false,
         wrapStream: () => {
           const pt = new PassThrough();
+          wrappedPt = pt;
           pt.write(firstBuf);
+          if (streamErrorAfterFirstChunk) {
+            pt.destroy(streamErrorAfterFirstChunk);
+            return pt;
+          }
+          if (streamEndedAfterFirstChunk) {
+            pt.end();
+            return pt;
+          }
+          stream.removeListener('end', onLateEnd);
+          stream.removeListener('error', onLateError);
           stream.on('error', err => pt.destroy(err));
           stream.pipe(pt);
           return pt;
@@ -2855,7 +2886,27 @@ export async function prepareStreamProxyResponse(params: {
     outHeaders['Content-Type'] = String(upstream.headers['content-type']);
   }
 
-  if (!outHeaders['accept-ranges']) {
+  const requestedRangeMatch = /^bytes=(\d+)-(\d*)/i.exec(
+    String(rangeHeader || '').trim(),
+  );
+  const requestedRangeStart = requestedRangeMatch
+    ? Number(requestedRangeMatch[1])
+    : 0;
+  const requestedNonZeroRange =
+    Boolean(requestedRangeMatch) && requestedRangeStart > 0;
+  const upstreamIgnoredRange =
+    requestedNonZeroRange &&
+    upstream.status === 200 &&
+    !upstream.headers['content-range'];
+
+  if (upstreamIgnoredRange) {
+    outHeaders['accept-ranges'] = 'none';
+    outHeaders['X-Proxy-Range-Ignored'] = '1';
+  } else if (upstream.status === 206) {
+    if (!outHeaders['accept-ranges']) {
+      outHeaders['Accept-Ranges'] = 'bytes';
+    }
+  } else if (!outHeaders['accept-ranges'] && upstream.headers['content-range']) {
     outHeaders['Accept-Ranges'] = 'bytes';
   }
 

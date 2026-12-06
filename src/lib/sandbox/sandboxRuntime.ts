@@ -2102,6 +2102,35 @@ export async function runProviderMeta(
   }
 }
 
+function isDirectVideoHostEpisodesFallback(
+  providerValue: string,
+  rawUrl: string,
+): boolean {
+  if (providerValue.trim().toLowerCase() !== '1cinevood') {
+    return false;
+  }
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const host = parsed.hostname.toLowerCase();
+    const path = parsed.pathname.toLowerCase();
+    if (
+      host.includes('hubcloud') ||
+      host.includes('hubdrive') ||
+      host.includes('vcloud') ||
+      host.includes('gdflix') ||
+      host.includes('filepress') ||
+      host.includes('gdtot') ||
+      host.includes('filebee') ||
+      path.includes('/drive/')
+    ) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 export async function runProviderEpisodes(
   code: string,
   params: {
@@ -2113,6 +2142,18 @@ export async function runProviderEpisodes(
 ): Promise<EpisodeLink[]> {
   const startedAt = debugLogStart('providerEpisodes', params.providerValue);
   try {
+    const cleanUrl = String(params.url || '').trim();
+    if (isDirectVideoHostEpisodesFallback(params.providerValue, cleanUrl)) {
+      const directList: EpisodeLink[] = [
+        {title: 'Play Video', link: cleanUrl},
+      ];
+      debugLogSuccess('providerEpisodes', params.providerValue, startedAt, {
+        count: directList.length,
+        directFallback: true,
+      });
+      return directList;
+    }
+
     const mod = executeProviderModuleCode(
       code,
       params.providerValue,

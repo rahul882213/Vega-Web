@@ -234,8 +234,26 @@ export const SeasonList: React.FC<SeasonListProps> = ({
     const indexInAll = episodes.findIndex(e => e.link === ep.link);
     const resolvedIndex = indexInAll >= 0 ? indexInAll : 0;
 
+    const itemId = infoUrl || metaTitle;
+    const existingItem = continueWatchingItems.find(
+      item =>
+        item.id === itemId &&
+        (item.episode?.link || '').trim() === (ep.link || '').trim(),
+    );
+    const cachedResume = ep.link
+      ? cacheStorage.getObject<number>(`resume_${ep.link}`) || 0
+      : 0;
+    const preservedPosition =
+      existingItem && existingItem.position > 0
+        ? existingItem.position
+        : cachedResume > 0
+          ? cachedResume
+          : 0;
+    const preservedDuration =
+      existingItem && existingItem.duration > 0 ? existingItem.duration : 0;
+
     upsertItem({
-      id: infoUrl || metaTitle,
+      id: itemId,
       title: metaTitle,
       episodeTitle: ep.title,
       seasonTitle: activeSeason?.title,
@@ -245,8 +263,8 @@ export const SeasonList: React.FC<SeasonListProps> = ({
       background: poster.background,
       providerValue,
       infoUrl,
-      position: 0,
-      duration: 0,
+      position: preservedPosition,
+      duration: preservedDuration,
       updatedAt: Date.now(),
     });
 

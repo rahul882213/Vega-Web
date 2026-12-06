@@ -479,7 +479,7 @@ async function startServer() {
         '-v',
         'quiet',
         '-rw_timeout',
-        '3000000',
+        '4000000',
         '-read_intervals',
         `${winStart}%${winEnd}`,
         '-select_streams',
@@ -494,7 +494,7 @@ async function startServer() {
       }
       args.push(inputUrl);
       const {stdout} = await execFileAsync('ffprobe', args, {
-        timeout: 3500,
+        timeout: 4500,
         maxBuffer: 2 * 1024 * 1024,
       });
       const kfs = String(stdout || '')

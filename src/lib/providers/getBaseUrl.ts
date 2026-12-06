@@ -23,6 +23,7 @@ export const STALE_URL_HOSTS = [
   'cinevood.plus',
   'one.1cinevood.baby',
   'one.cinevood.business',
+  'cinevood.college',
   'animesalt.cx',
   'moviesleech.club',
   'world4ufree.vu',
@@ -31,8 +32,8 @@ export const STALE_URL_HOSTS = [
 ];
 
 export const FALLBACK_LIVE_MIRRORS: Record<string, BaseUrlEntry> = {
-  '1cinevood': {name: 'cinewood', url: 'https://cinevood.college'},
-  cinewood: {name: 'cinewood', url: 'https://cinevood.college'},
+  '1cinevood': {name: 'cinewood', url: 'https://proxy01.cvproxy.workers.dev'},
+  cinewood: {name: 'cinewood', url: 'https://proxy01.cvproxy.workers.dev'},
   w4u: {name: 'world4ufree', url: 'https://new2.world4ufree.watch'},
   movielinkbd: {name: 'movielinkbd', url: 'https://y85rfw.movielinkbd.at'},
   movielinkdb: {name: 'movielinkbd', url: 'https://y85rfw.movielinkbd.at'},

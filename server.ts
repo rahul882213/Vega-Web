@@ -1512,7 +1512,7 @@ async function startServer() {
       const buildRemoteBackendUrl =
         sanitizeRemoteUrlForBuild(
           remoteBackendUrl || process.env.VITE_REMOTE_BACKEND_URL || '',
-        ) || 'https://vegawebs.netlify.app';
+        ) || 'https://vega-web-5c365.containers.snapdeploy.app';
 
       let pagesEnabled = false;
       let pagesUrl = `https://${targetOwner}.github.io/${sanitizedRepo}/`;

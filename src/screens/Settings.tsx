@@ -81,7 +81,7 @@ export const Settings: React.FC = () => {
     try {
       const parsed = new URL(rawInput);
       if (isDisallowedRemoteBackendHost(parsed.hostname)) {
-        return `Obsolete or static-site host (${parsed.hostname}) cannot be used as a Vega backend. Leave blank on Netlify or use https://vegawebs.netlify.app.`;
+        return `Obsolete or static-site host (${parsed.hostname}) cannot be used as a Vega backend. Use https://vega-web-5c365.containers.snapdeploy.app.`;
       }
     } catch {
       // Fall through to standard URL validation
@@ -158,7 +158,7 @@ export const Settings: React.FC = () => {
       showAppDialog({
         title: 'Invalid Backend URL',
         message: allowLocal
-          ? 'Please enter a valid http:// or https:// backend URL (for example, https://vegawebs.netlify.app).'
+          ? 'Please enter a valid http:// or https:// backend URL (for example, https://vega-web-5c365.containers.snapdeploy.app).'
           : 'Please enter a valid public https:// backend URL (localhost cannot be used on static hosts).',
         variant: 'warning',
       });
@@ -173,7 +173,7 @@ export const Settings: React.FC = () => {
       showAppDialog({
         title: 'No Remote Backend Configured',
         message:
-          'Deploy Vega-Web to Netlify (https://vegawebs.netlify.app) and paste your https:// site URL here before testing.',
+          'Deploy Vega-Web on SnapDeploy (https://vega-web-5c365.containers.snapdeploy.app) and paste your https:// backend URL here before testing.',
         variant: 'warning',
       });
       return;
@@ -235,7 +235,7 @@ export const Settings: React.FC = () => {
       ) {
         showAppDialog({
           title: 'Proxy Endpoint Error',
-          message: `Health succeeded, but POST ${proxyCheckUrl} returned HTTP ${proxyCheckRes.status}. Verify the Netlify Functions backend is deployed at this URL.`,
+          message: `Health succeeded, but POST ${proxyCheckUrl} returned HTTP ${proxyCheckRes.status}. Verify the Vega-Web backend is deployed at this URL.`,
           variant: 'error',
         });
         return;
@@ -763,16 +763,16 @@ export const Settings: React.FC = () => {
                   <p
                     className="text-sm font-semibold"
                     style={{color: colors.onSurface}}>
-                    Remote Proxy Server (Cloud Run / Netlify)
+                    Remote Proxy Server (SnapDeploy / Docker)
                   </p>
                   <p
                     className="text-xs"
                     style={{color: colors.onSurfaceVariant}}>
                     {isStaticOrGitHubPagesHost()
-                      ? `Active static-host relay: ${getEffectiveApiBaseUrl() || 'https://vegawebs.netlify.app'}`
+                      ? `Active static-host relay: ${getEffectiveApiBaseUrl() || 'https://vega-web-5c365.containers.snapdeploy.app'}`
                       : getEffectiveApiBaseUrl()
                         ? `Custom backend active: ${getEffectiveApiBaseUrl()}`
-                        : `Active backend: Same-origin /api (${typeof window !== 'undefined' ? window.location.origin : ''}) · Set a Cloud Run URL (e.g. https://service.run.app) for persistent FFmpeg streaming`}
+                        : `Active backend: Same-origin /api (${typeof window !== 'undefined' ? window.location.origin : ''}) · Optionally set a SnapDeploy backend URL (e.g. https://vega-web-5c365.containers.snapdeploy.app)`}
                   </p>
                 </div>
               </div>
@@ -785,8 +785,8 @@ export const Settings: React.FC = () => {
                 onChange={e => setRemoteBackendUrlState(e.target.value)}
                 placeholder={
                   isStaticOrGitHubPagesHost()
-                    ? 'https://your-service.run.app or https://vegawebs.netlify.app'
-                    : 'https://your-service.run.app (blank = same-origin /api)'
+                    ? 'https://vega-web-5c365.containers.snapdeploy.app'
+                    : 'https://vega-web-5c365.containers.snapdeploy.app (blank = same-origin /api)'
                 }
                 className="flex-1 h-9 px-3 rounded-xl border text-xs outline-none"
                 style={{
@@ -817,7 +817,7 @@ export const Settings: React.FC = () => {
                       showAppDialog({
                         title: 'Invalid Backend URL',
                         message: allowLocal
-                          ? 'Please enter a full http:// or https:// URL (e.g. https://your-service.run.app or https://vegawebs.netlify.app) or leave blank for same-origin /api.'
+                          ? 'Please enter a full http:// or https:// URL (e.g. https://vega-web-5c365.containers.snapdeploy.app) or leave blank for same-origin /api.'
                           : 'Please enter a full public https:// URL (localhost is not allowed on static hosts).',
                         variant: 'warning',
                       });

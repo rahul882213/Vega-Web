@@ -1425,8 +1425,8 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
           }
           const bases = isRemoteTranscodeHost
             ? remoteBackendBase
-              ? [remoteBackendBase, '']
-              : ['']
+              ? [remoteBackendBase]
+              : []
             : remoteBackendBase
               ? ['', remoteBackendBase]
               : [''];

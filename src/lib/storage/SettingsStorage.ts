@@ -631,7 +631,8 @@ export class SettingsStorage {
 
 export const settingsStorage = new SettingsStorage();
 
-const DEFAULT_STATIC_HOST_BACKEND_URL = 'https://vegawebs.netlify.app';
+const DEFAULT_STATIC_HOST_BACKEND_URL =
+  'https://vega-web-5c365.containers.snapdeploy.app';
 
 export function getDefaultRemoteBackendUrl(): string {
   const envUrl =

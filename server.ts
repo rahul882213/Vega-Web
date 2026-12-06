@@ -1511,7 +1511,7 @@ async function startServer() {
 
       const buildRemoteBackendUrl =
         sanitizeRemoteUrlForBuild(
-          remoteBackendUrl || process.env.VITE_REMOTE_BACKEND_URL,
+          remoteBackendUrl || process.env.VITE_REMOTE_BACKEND_URL || '',
         ) || 'https://vegawebs.netlify.app';
 
       let pagesEnabled = false;

@@ -1059,7 +1059,7 @@ function resolveOptionalProxyUrl(raw?: string): string {
 }
 
 const ENV_STREAM_PROXY_URL = resolveOptionalProxyUrl(
-  process.env.STREAM_PROXY_URL,
+  process.env.STREAM_PROXY_URL ?? '',
 );
 const socksAgentCache = new Map<string, http.Agent>();
 

@@ -45,9 +45,12 @@ function sanitizeViteRemoteBackendUrl(raw?: string): string {
 
 export default defineConfig(() => {
   const sanitizedRemoteBackendUrl = sanitizeViteRemoteBackendUrl(
-    process.env.VITE_REMOTE_BACKEND_URL,
+    process.env.VITE_REMOTE_BACKEND_URL ?? '',
   );
-  if (process.env.VITE_REMOTE_BACKEND_URL !== sanitizedRemoteBackendUrl) {
+  if (
+    process.env.VITE_REMOTE_BACKEND_URL !== undefined &&
+    process.env.VITE_REMOTE_BACKEND_URL !== sanitizedRemoteBackendUrl
+  ) {
     process.env.VITE_REMOTE_BACKEND_URL = sanitizedRemoteBackendUrl;
   }
 

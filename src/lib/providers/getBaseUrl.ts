@@ -2,6 +2,7 @@ import {
   cacheStorageService,
   extensionStorage,
   getEffectiveApiBaseUrl,
+  getNetlifyFallbackBaseUrl,
   isStaticOrGitHubPagesHost,
   normalizeRemoteBackendUrl,
   settingsStorage,
@@ -67,6 +68,10 @@ export function isStaleUrl(raw?: string | null): boolean {
 
 function getProxyEndpoint(): string {
   if (isStaticOrGitHubPagesHost()) {
+    const netlifyBase = getNetlifyFallbackBaseUrl();
+    if (netlifyBase) {
+      return `${netlifyBase}/api/proxy`;
+    }
     const remote = normalizeRemoteBackendUrl(
       settingsStorage.getRemoteBackendUrl(),
       false,
@@ -94,15 +99,6 @@ async function resolvePortalUrlViaProxy(
   pattern: RegExp,
   fallbackUrl: string,
 ): Promise<string> {
-  const backendStatus = useBackendStatusStore.getState().status;
-  if (
-    isStaticOrGitHubPagesHost() &&
-    (backendStatus === 'waking' ||
-      backendStatus === 'connecting' ||
-      backendStatus === 'unavailable')
-  ) {
-    return fallbackUrl;
-  }
   const proxyEndpoint = getProxyEndpoint();
   if (!proxyEndpoint) {
     return fallbackUrl;

@@ -18,11 +18,14 @@ import {
   extensionStorage,
   settingsStorage,
   isStaticOrGitHubPagesHost,
+  isNetlifyHost,
+  getNetlifyFallbackBaseUrl,
   normalizeRemoteBackendUrl,
 } from '../storage';
 import {useWebViewModalStore} from '../zustand/webViewModalStore';
 import {useBackendStatusStore} from '../zustand/backendStatusStore';
 import {
+  ensureBackendAwakeForFeature,
   notifyBackendWakingDetected,
   syncBackendHealthOk,
 } from '../services/backendWakeup';
@@ -406,7 +409,7 @@ export interface RemoteBackendDiagnosticState {
 }
 
 const BACKEND_FAILURE_COOLDOWN_MS = 20000;
-const RELAY_FAILURE_COOLDOWN_MS = 20000;
+const RELAY_FAILURE_COOLDOWN_MS = 5000;
 
 let remoteBackendState: RemoteBackendDiagnosticState = {
   status: 'unknown',
@@ -539,6 +542,7 @@ export async function proxyFetch(
     body?: string | Uint8Array | null;
     redirect?: 'follow' | 'manual';
     signal?: AbortSignal;
+    preferRemoteBackend?: boolean;
   },
 ): Promise<{
   status: number;
@@ -655,8 +659,13 @@ export async function proxyFetch(
     redirect: init?.redirect || 'follow',
   });
 
-  // 2. Try backend proxy (/api/proxy and optional remote Node.js Express backend)
+  // 2. Three-tier proxy priority:
+  //    Priority 1: Direct browser CORS (handled above for CORS-open hosts)
+  //    Priority 2: Existing Netlify-compatible /api/proxy (same-origin on Netlify/Express, or vegawebs.netlify.app on static GitHub Pages)
+  //    Priority 3: Optional SnapDeploy backend (preferred ONLY for server-heavy features like BollyFlix stream extraction, or fallback if Netlify fails)
   const isStaticHost = isStaticOrGitHubPagesHost();
+  const isNetlify = isNetlifyHost();
+  const netlifyBase = getNetlifyFallbackBaseUrl();
   const remoteBackend = normalizeRemoteBackendUrl(
     settingsStorage.getRemoteBackendUrl(),
     !isStaticHost,
@@ -664,13 +673,12 @@ export async function proxyFetch(
   const storeBackendStatus = useBackendStatusStore.getState().status;
 
   const isBackendSleepingOrDownInStore =
-    isStaticHost &&
+    Boolean(remoteBackend) &&
     (storeBackendStatus === 'waking' ||
       storeBackendStatus === 'connecting' ||
       storeBackendStatus === 'unavailable');
 
   const shouldSkipKnownDeadRemote =
-    isStaticHost &&
     Boolean(remoteBackend) &&
     (isBackendSleepingOrDownInStore ||
       (remoteBackendState.endpoint === remoteBackend &&
@@ -678,18 +686,46 @@ export async function proxyFetch(
           remoteBackendState.status === 'unreachable') &&
         Date.now() - remoteBackendState.checkedAt < BACKEND_FAILURE_COOLDOWN_MS));
 
-  const proxyEndpoints = isStaticHost
-    ? remoteBackend && !shouldSkipKnownDeadRemote
-      ? [`${remoteBackend}/api/proxy`]
-      : []
-    : remoteBackend
-      ? ['/api/proxy', `${remoteBackend}/api/proxy`]
-      : ['/api/proxy'];
+  const snapDeployProxyEndpoint =
+    remoteBackend && !shouldSkipKnownDeadRemote
+      ? `${remoteBackend}/api/proxy`
+      : '';
+  const netlifyProxyEndpoint = isNetlify
+    ? '/api/proxy'
+    : netlifyBase
+      ? `${netlifyBase}/api/proxy`
+      : '';
+
+  const candidateEndpoints: string[] = [];
+  if (init?.preferRemoteBackend) {
+    if (!isStaticHost && !isNetlify) {
+      candidateEndpoints.push('/api/proxy');
+    }
+    if (snapDeployProxyEndpoint) {
+      candidateEndpoints.push(snapDeployProxyEndpoint);
+    }
+    if (netlifyProxyEndpoint) {
+      candidateEndpoints.push(netlifyProxyEndpoint);
+    }
+  } else {
+    if (isStaticHost) {
+      if (netlifyProxyEndpoint) candidateEndpoints.push(netlifyProxyEndpoint);
+      if (snapDeployProxyEndpoint) candidateEndpoints.push(snapDeployProxyEndpoint);
+    } else if (isNetlify) {
+      candidateEndpoints.push('/api/proxy');
+      if (snapDeployProxyEndpoint) candidateEndpoints.push(snapDeployProxyEndpoint);
+    } else {
+      candidateEndpoints.push('/api/proxy');
+      if (snapDeployProxyEndpoint) candidateEndpoints.push(snapDeployProxyEndpoint);
+    }
+  }
+
+  const proxyEndpoints = Array.from(new Set(candidateEndpoints.filter(Boolean)));
 
   const edgeEndpoint =
     remoteBackend && !shouldSkipKnownDeadRemote
       ? `${remoteBackend}/api/edge-proxy`
-      : !isStaticHost
+      : !isStaticHost && !isNetlify
         ? '/api/edge-proxy'
         : '';
 
@@ -704,23 +740,29 @@ export async function proxyFetch(
 
   const attemptErrors: string[] = [];
 
-  if (isStaticHost && !remoteBackend) {
-    attemptErrors.push('No remote proxy backend configured for static host');
-  } else if (shouldSkipKnownDeadRemote) {
-    attemptErrors.push(
-      isBackendSleepingOrDownInStore
-        ? `Remote backend is ${storeBackendStatus === 'unavailable' ? 'unavailable' : 'waking up'}; trying direct CORS & fallback relays`
-        : remoteBackendState.message ||
-            `Remote backend (${remoteBackend}) recently returned ${remoteBackendState.status}`,
-    );
+  if (proxyEndpoints.length === 0) {
+    if (isStaticHost && !netlifyBase && !remoteBackend) {
+      attemptErrors.push('No proxy backend configured for static host');
+    } else if (shouldSkipKnownDeadRemote && !netlifyProxyEndpoint) {
+      attemptErrors.push(
+        isBackendSleepingOrDownInStore
+          ? `Remote backend is ${storeBackendStatus === 'unavailable' ? 'unavailable' : 'waking up'}; trying direct CORS & fallback relays`
+          : remoteBackendState.message ||
+              `Remote backend (${remoteBackend}) recently returned ${remoteBackendState.status}`,
+      );
+    }
   }
 
   const tryProxyEndpoint = async (endpoint: string) => {
     if (remainingMs() <= 500 || init?.signal?.aborted) {
       return {skip: true as const};
     }
-    const isRemote = endpoint.startsWith('http');
-    const timeoutCap = Math.min(isRemote ? 17500 : 17500, remainingMs());
+    const isConfiguredSnapDeploy =
+      Boolean(remoteBackend) && endpoint.startsWith(remoteBackend);
+    const timeoutCap = Math.min(
+      isConfiguredSnapDeploy ? 17500 : 12000,
+      remainingMs(),
+    );
     const linked = createLinkedTimeoutSignal(init?.signal, timeoutCap);
     try {
       const res = await fetch(endpoint, {
@@ -742,7 +784,7 @@ export async function proxyFetch(
       if (res.ok && contentType.includes('application/json')) {
         const data = await res.json();
         if (data && typeof data.status === 'number') {
-          if (isRemote && remoteBackend) {
+          if (isConfiguredSnapDeploy && remoteBackend) {
             remoteBackendState = {
               status: 'ok',
               endpoint: remoteBackend,
@@ -801,7 +843,7 @@ export async function proxyFetch(
         res.status === 503 && (/suspend/i.test(errText) || isWakingPage);
 
       if (
-        isRemote &&
+        isConfiguredSnapDeploy &&
         remoteBackend &&
         (res.status === 503 ||
           res.status === 502 ||
@@ -832,7 +874,7 @@ export async function proxyFetch(
       );
       return {skip: true as const};
     } catch (err: any) {
-      if (isRemote && remoteBackend && !init?.signal?.aborted) {
+      if (isConfiguredSnapDeploy && remoteBackend && !init?.signal?.aborted) {
         remoteBackendState = {
           status: 'unreachable',
           endpoint: remoteBackend,
@@ -966,12 +1008,7 @@ export async function proxyFetch(
     Date.now() - lastPublicRelayFailureAt < RELAY_FAILURE_COOLDOWN_MS;
   const hasSensitiveOrAuthHeaders = Object.keys(headers).some(k => {
     const lower = k.toLowerCase();
-    return (
-      lower === 'cookie' ||
-      lower === 'authorization' ||
-      lower === 'referer' ||
-      lower === 'origin'
-    );
+    return lower === 'cookie' || lower === 'authorization';
   });
   if (
     method === 'GET' &&
@@ -1089,7 +1126,10 @@ export async function proxyFetch(
   throw finalError;
 }
 
-function createProviderFetchFunction(author: string) {
+function createProviderFetchFunction(
+  author: string,
+  preferRemoteBackend = false,
+) {
   return async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const rawUrl =
       typeof input === 'string'
@@ -1150,6 +1190,7 @@ function createProviderFetchFunction(author: string) {
       body: bodyPayload,
       redirect: init?.redirect === 'manual' ? 'manual' : 'follow',
       signal: init?.signal || undefined,
+      preferRemoteBackend,
     });
 
     const respHeaders = new Headers();
@@ -1183,7 +1224,10 @@ function createProviderFetchFunction(author: string) {
   };
 }
 
-function createProviderAxios(author: string) {
+function createProviderAxios(
+  author: string,
+  preferRemoteBackend = false,
+) {
   const customAdapter = async (
     config: InternalAxiosRequestConfig,
   ): Promise<AxiosResponse> => {
@@ -1240,6 +1284,7 @@ function createProviderAxios(author: string) {
       body,
       redirect: config.maxRedirects === 0 ? 'manual' : 'follow',
       signal: config.signal as AbortSignal | undefined,
+      preferRemoteBackend,
     });
 
     // Handle Kartoons guest/diagnostic stream link requests gracefully without wiping session
@@ -1304,6 +1349,7 @@ function createProviderAxios(author: string) {
                 body,
                 redirect: config.maxRedirects === 0 ? 'manual' : 'follow',
                 signal: config.signal as AbortSignal | undefined,
+                preferRemoteBackend,
               });
             }
           }
@@ -1588,13 +1634,14 @@ const cryptoShim: ProviderContext['Crypto'] = {
 export function createProviderContext(
   providerValue: string,
   sourceAuthor?: string,
+  preferRemoteBackend = false,
 ): ProviderContext {
   const author =
     sourceAuthor ||
     extensionStorage.getDefaultProviderSource()?.author ||
     'default';
 
-  const providerAxios = createProviderAxios(author);
+  const providerAxios = createProviderAxios(author, preferRemoteBackend);
   const kvStore = createScopedKvStore(author, providerValue);
 
   return {
@@ -1731,6 +1778,7 @@ export function executeProviderModuleCode(
   code: string,
   providerValue: string,
   sourceAuthor?: string,
+  preferRemoteBackend = false,
 ): Record<string, any> {
   const author =
     sourceAuthor ||
@@ -1738,10 +1786,10 @@ export function executeProviderModuleCode(
     'default';
   const exports: Record<string, any> = {};
   const module = {exports};
-  const customFetch = createProviderFetchFunction(author);
+  const customFetch = createProviderFetchFunction(author, preferRemoteBackend);
 
   const requireShim = (id: string) => {
-    if (id === 'axios') return createProviderAxios(author);
+    if (id === 'axios') return createProviderAxios(author, preferRemoteBackend);
     if (id === 'cheerio') return cheerio;
     if (id === 'crypto' || id === 'expo-crypto') return cryptoShim;
     throw new Error(`Module "${id}" is not available in Vega provider runtime`);
@@ -2165,10 +2213,16 @@ export async function runProviderStream(
     type: params.type,
   });
   try {
+    const needsSnapDeployStreamSupport =
+      params.providerValue.trim().toLowerCase() === 'bollyflix';
+    if (needsSnapDeployStreamSupport) {
+      await ensureBackendAwakeForFeature(12000);
+    }
     const mod = executeProviderModuleCode(
       code,
       params.providerValue,
       params.sourceAuthor,
+      needsSnapDeployStreamSupport,
     );
     if (typeof mod.getStream !== 'function') {
       throw new Error(`getStream not found in ${params.providerValue}`);
@@ -2176,6 +2230,7 @@ export async function runProviderStream(
     const providerContext = createProviderContext(
       params.providerValue,
       params.sourceAuthor,
+      needsSnapDeployStreamSupport,
     );
     const res = await runWithTimeout(
       Promise.resolve(

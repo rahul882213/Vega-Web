@@ -11,6 +11,7 @@ import {useVegaNavigation} from '../NavigationContext';
 import useDownloadsStore, {DownloadItem} from '../lib/zustand/downloadsStore';
 import {
   getEffectiveApiBaseUrl,
+  getNetlifyFallbackBaseUrl,
   isStaticOrGitHubPagesHost,
 } from '../lib/storage';
 import {useBackendStatusStore} from '../lib/zustand/backendStatusStore';
@@ -132,17 +133,18 @@ export const Downloads: React.FC = () => {
               const encodedHeaders = item.headers
                 ? window.btoa(JSON.stringify(item.headers))
                 : '';
-              const apiPrefix = getEffectiveApiBaseUrl();
+              const netlifyFallback = getNetlifyFallbackBaseUrl();
               const isStaticHost = isStaticOrGitHubPagesHost();
+              const apiPrefix =
+                isStaticHost && backendStatus !== 'connected' && netlifyFallback
+                  ? netlifyFallback
+                  : getEffectiveApiBaseUrl() || netlifyFallback;
               const useDirect =
                 !encodedHeaders &&
                 !item.url.includes('.m3u8') &&
                 !item.url.includes('.mpd') &&
-                ((isStaticHost && !apiPrefix) ||
-                  (isStaticHost &&
-                    (backendStatus === 'unavailable' ||
-                      backendStatus === 'waking' ||
-                      backendStatus === 'connecting')));
+                isStaticHost &&
+                !apiPrefix;
               const directDownloadUrl = useDirect
                 ? item.url
                 : `${apiPrefix}/api/stream-proxy?url=${encodeURIComponent(

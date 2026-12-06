@@ -21,8 +21,10 @@ export {
   PLAYBACK_SPEED_STEP,
   PLAYER_RESIZE_MODES,
   isStaticOrGitHubPagesHost,
+  isNetlifyHost,
   isDisallowedRemoteBackendHost,
   getEffectiveApiBaseUrl,
+  getNetlifyFallbackBaseUrl,
   getDefaultRemoteBackendUrl,
   normalizeRemoteBackendUrl,
 } from './SettingsStorage';

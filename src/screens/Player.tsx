@@ -44,6 +44,8 @@ import {
   settingsStorage,
   cacheStorage,
   isStaticOrGitHubPagesHost,
+  isNetlifyHost,
+  getNetlifyFallbackBaseUrl,
   PLAYBACK_SPEEDS,
   PLAYER_RESIZE_MODES,
   PlayerResizeMode,
@@ -57,8 +59,10 @@ import {
 } from '../lib/sandbox/sandboxRuntime';
 import {useBackendStatusStore} from '../lib/zustand/backendStatusStore';
 import {
+  ensureBackendAwakeForFeature,
   retryBackendConnection,
   syncBackendHealthOk,
+  wakeBackendOnStartup,
 } from '../lib/services/backendWakeup';
 
 interface AudioTrackItem {
@@ -252,8 +256,12 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
   const [playbackError, setPlaybackError] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
+  const activeProviderValue = routeParams.providerValue || provider.value || '';
+  const isBollyFlixProvider =
+    activeProviderValue.trim().toLowerCase() === 'bollyflix';
   const backendStatus = useBackendStatusStore(state => state.status);
   const remoteBackendBase = settingsStorage.getRemoteBackendUrl();
+  const netlifyFallbackBase = getNetlifyFallbackBaseUrl();
   const isRemoteTranscodeHost =
     typeof window !== 'undefined' && isStaticOrGitHubPagesHost();
   const [decoderMode, setDecoderMode] = useState<DecoderMode>('direct');
@@ -266,7 +274,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     isRemoteTranscodeHost ? remoteBackendBase : '',
   );
   const [useRemoteProxyFallback, setUseRemoteProxyFallback] = useState(
-    () => isRemoteTranscodeHost,
+    () => isRemoteTranscodeHost && (!netlifyFallbackBase || isBollyFlixProvider),
   );
   const [useRawUrlFallback, setUseRawUrlFallback] = useState(false);
   const triedDecoderStagesRef = useRef<Set<string>>(new Set());
@@ -541,23 +549,39 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     const isMkvContainer =
       selectedStream?.type?.toLowerCase() === 'mkv' ||
       rawLink.toLowerCase().includes('.mkv');
+    if (
+      isRemoteTranscodeHost &&
+      (isBollyFlixProvider || isMkvContainer) &&
+      remoteBackendBase &&
+      backendStatus === 'idle'
+    ) {
+      void wakeBackendOnStartup();
+    }
     const isRemoteUnavailable =
       isRemoteTranscodeHost &&
       (backendStatus === 'unavailable' ||
         backendStatus === 'waking' ||
         backendStatus === 'connecting' ||
         !remoteBackendBase);
+    const preferSnapDeployForStream =
+      isRemoteTranscodeHost &&
+      !isRemoteUnavailable &&
+      (isBollyFlixProvider || isMkvContainer || !netlifyFallbackBase);
+    const isServerlessOrigin = isRemoteTranscodeHost || isNetlifyHost();
+    const hasAnyStreamProxy = isRemoteTranscodeHost
+      ? Boolean(netlifyFallbackBase) || !isRemoteUnavailable
+      : true;
     const shouldStartDirectRaw =
       !rawLink.startsWith('blob:') &&
       !rawLink.startsWith('/api/') &&
-      (isRemoteUnavailable ||
-        (isRemoteTranscodeHost &&
+      (!hasAnyStreamProxy ||
+        (isServerlessOrigin &&
           !encodedStreamHeaders &&
           !isHlsStream &&
           !isDashStream &&
           !isMkvContainer));
 
-    setUseRemoteProxyFallback(isRemoteTranscodeHost && !shouldStartDirectRaw);
+    setUseRemoteProxyFallback(preferSnapDeployForStream);
     setUseRawUrlFallback(shouldStartDirectRaw);
 
     // Check saved resume position
@@ -816,8 +840,12 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     return [...probedSubTracks, ...ext];
   }, [probedSubTracks, externalSubs]);
 
-  const streamProxyBase =
-    useRemoteProxyFallback || isRemoteTranscodeHost
+  const isSnapDeployConnected = backendStatus === 'connected';
+  const streamProxyBase = isRemoteTranscodeHost
+    ? useRemoteProxyFallback && remoteBackendBase && isSnapDeployConnected
+      ? remoteBackendBase
+      : netlifyFallbackBase || remoteBackendBase || ''
+    : useRemoteProxyFallback && remoteBackendBase
       ? remoteBackendBase
       : apiBaseUrl || '';
 
@@ -1008,8 +1036,11 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     if (remoteBackendBase && resolvedVideoUrl.startsWith(remoteBackendBase)) {
       return true;
     }
+    if (netlifyFallbackBase && resolvedVideoUrl.startsWith(netlifyFallbackBase)) {
+      return true;
+    }
     return false;
-  }, [resolvedVideoUrl, remoteBackendBase]);
+  }, [resolvedVideoUrl, remoteBackendBase, netlifyFallbackBase]);
 
   // Attach HLS.js, DASH.js, or HTML5 Video source
   useEffect(() => {
@@ -1140,7 +1171,14 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
           !tried.has('remote')
         ) {
           tried.add('remote');
-          setUseRemoteProxyFallback(true);
+          void ensureBackendAwakeForFeature(12000).then(ok => {
+            if (ok) {
+              setUseRemoteProxyFallback(true);
+            } else if (!useRawUrlFallback && !isLocalBlob && !tried.has('raw')) {
+              tried.add('raw');
+              setUseRawUrlFallback(true);
+            }
+          });
         } else if (!useRawUrlFallback && !isLocalBlob && !tried.has('raw')) {
           tried.add('raw');
           if (lastProxyErrorUrlRef.current) {
@@ -1334,7 +1372,14 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
           if (resolvedVideoUrl.includes('/api/stream-proxy')) {
             lastProxyErrorUrlRef.current = resolvedVideoUrl;
           }
-          setUseRemoteProxyFallback(true);
+          void ensureBackendAwakeForFeature(12000).then(ok => {
+            if (ok) {
+              setUseRemoteProxyFallback(true);
+            } else if (!useRawUrlFallback && !isLocalBlob && !tried.has('raw')) {
+              tried.add('raw');
+              setUseRawUrlFallback(true);
+            }
+          });
         } else if (!useRawUrlFallback && !isLocalBlob && !tried.has('raw')) {
           tried.add('raw');
           const failedProxyUrl =
@@ -1474,9 +1519,14 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
             subParams.set('headers', encodedStreamHeaders);
           }
           const bases = isRemoteTranscodeHost
-            ? remoteBackendBase
-              ? [remoteBackendBase]
-              : []
+            ? Array.from(
+                new Set(
+                  [
+                    netlifyFallbackBase,
+                    isSnapDeployConnected ? remoteBackendBase : '',
+                  ].filter(Boolean),
+                ),
+              )
             : remoteBackendBase
               ? ['', remoteBackendBase]
               : [''];
@@ -1895,7 +1945,10 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
   const absoluteDirectStreamUrl = useMemo(() => {
     if (!selectedStream?.link) return '';
     const originBase = isRemoteTranscodeHost
-      ? remoteBackendBase || window.location.origin
+      ? (isSnapDeployConnected ? remoteBackendBase : netlifyFallbackBase) ||
+        remoteBackendBase ||
+        netlifyFallbackBase ||
+        window.location.origin
       : window.location.origin;
     if (selectedStream.link.startsWith('http')) {
       const proxyBlocked =

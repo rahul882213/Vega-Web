@@ -37,10 +37,8 @@ export const StreamingTabBar: React.FC = () => {
       ? '#22c55e'
       : backendStatus === 'waking' || backendStatus === 'connecting'
         ? '#f59e0b'
-        : backendStatus === 'unavailable'
-          ? colors.error
-          : null;
-  const statusTooltip = `Backend: ${getBackendStatusLabel(backendStatus)}`;
+        : null;
+  const statusTooltip = `Optional Backend: ${getBackendStatusLabel(backendStatus)}`;
 
   const visibleTabs = ALL_TABS.filter(
     t => !(hideDownloadsTab && t.key === 'Downloads'),

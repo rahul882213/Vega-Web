@@ -787,16 +787,16 @@ export const Settings: React.FC = () => {
                   <p
                     className="text-sm font-semibold"
                     style={{color: colors.onSurface}}>
-                    Remote Proxy Server (SnapDeploy / Docker)
+                    Optional Stream Backend (SnapDeploy / Docker)
                   </p>
                   <p
                     className="text-xs"
                     style={{color: colors.onSurfaceVariant}}>
                     {isStaticOrGitHubPagesHost()
-                      ? `Active static-host relay: ${getEffectiveApiBaseUrl() || 'https://vega-web-5c365.containers.snapdeploy.app'}`
+                      ? `Used only for BollyFlix stream proxy & FFmpeg/FFprobe (${getEffectiveApiBaseUrl() || 'https://vega-web-5c365.containers.snapdeploy.app'}). Core browsing runs independently.`
                       : getEffectiveApiBaseUrl()
-                        ? `Custom backend active: ${getEffectiveApiBaseUrl()}`
-                        : `Active backend: Same-origin /api (${typeof window !== 'undefined' ? window.location.origin : ''}) · Optionally set a SnapDeploy backend URL (e.g. https://vega-web-5c365.containers.snapdeploy.app)`}
+                        ? `Optional backend configured: ${getEffectiveApiBaseUrl()}`
+                        : `Active backend: Same-origin /api (${typeof window !== 'undefined' ? window.location.origin : ''}) · Optionally set a SnapDeploy backend URL for server-side FFmpeg`}
                   </p>
                 </div>
               </div>

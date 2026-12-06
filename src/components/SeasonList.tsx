@@ -18,6 +18,7 @@ import {
   mainStorage,
   cacheStorage,
   getEffectiveApiBaseUrl,
+  getNetlifyFallbackBaseUrl,
   isStaticOrGitHubPagesHost,
 } from '../lib/storage';
 import useContinueWatchingStore from '../lib/zustand/continueWatchingStore';
@@ -327,18 +328,19 @@ export const SeasonList: React.FC<SeasonListProps> = ({
       const encodedHeaders = chosen.headers
         ? window.btoa(JSON.stringify(chosen.headers))
         : '';
-      const apiPrefix = getEffectiveApiBaseUrl();
+      const netlifyFallback = getNetlifyFallbackBaseUrl();
       const backendStatus = useBackendStatusStore.getState().status;
       const isStaticHost = isStaticOrGitHubPagesHost();
+      const apiPrefix =
+        isStaticHost && backendStatus !== 'connected' && netlifyFallback
+          ? netlifyFallback
+          : getEffectiveApiBaseUrl() || netlifyFallback;
       const shouldDirectDownload =
         !encodedHeaders &&
         !chosen.link.includes('.m3u8') &&
         !chosen.link.includes('.mpd') &&
-        ((isStaticHost && !apiPrefix) ||
-          (isStaticHost &&
-            (backendStatus === 'unavailable' ||
-              backendStatus === 'waking' ||
-              backendStatus === 'connecting')));
+        isStaticHost &&
+        !apiPrefix;
       const proxyUrl = `${apiPrefix}/api/stream-proxy?url=${encodeURIComponent(chosen.link)}${
         encodedHeaders ? `&headers=${encodeURIComponent(encodedHeaders)}` : ''
       }`;

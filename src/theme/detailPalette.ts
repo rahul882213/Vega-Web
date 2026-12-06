@@ -1,7 +1,12 @@
 import {useEffect, useState} from 'react';
 import type {M3Palette} from './colors';
 import {useM3Colors} from './M3PaletteContext';
-import {settingsStorage, getEffectiveApiBaseUrl} from '../lib/storage';
+import {
+  settingsStorage,
+  getEffectiveApiBaseUrl,
+  getNetlifyFallbackBaseUrl,
+} from '../lib/storage';
+import {useBackendStatusStore} from '../lib/zustand/backendStatusStore';
 
 export function useDetailSeedPalette(imageUrl?: string): M3Palette {
   const basePalette = useM3Colors();
@@ -23,7 +28,13 @@ export function useDetailSeedPalette(imageUrl?: string): M3Palette {
     let cancelled = false;
     const img = new Image();
     img.crossOrigin = 'anonymous';
-    const apiPrefix = getEffectiveApiBaseUrl();
+    const netlifyFallback = getNetlifyFallbackBaseUrl();
+    const backendConnected =
+      useBackendStatusStore.getState().status === 'connected';
+    const apiPrefix =
+      netlifyFallback && !backendConnected
+        ? netlifyFallback
+        : getEffectiveApiBaseUrl();
     const proxyUrl = `${apiPrefix}/api/stream-proxy?url=${encodeURIComponent(imageUrl)}`;
     img.onload = () => {
       if (cancelled) return;

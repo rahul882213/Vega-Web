@@ -8,9 +8,9 @@ import {
   useBackendStatusStore,
 } from '../zustand/backendStatusStore';
 
-const MAX_WAKE_ATTEMPTS = 6;
+const MAX_WAKE_ATTEMPTS = 8;
 const MAX_NETWORK_RETRIES = 3;
-const WAKE_POLL_DELAYS_MS = [6000, 8000, 9000, 10000, 10000];
+const WAKE_POLL_DELAYS_MS = [5000, 6000, 7000, 8000, 9000, 10000, 10000];
 const NETWORK_RETRY_DELAYS_MS = [2500, 4500];
 const HEALTH_REQUEST_TIMEOUT_MS = 6500;
 
@@ -288,7 +288,9 @@ async function runBoundedWakeSequence(forceRestart: boolean): Promise<boolean> {
 
   const task = (async (): Promise<boolean> => {
     let wakeSignalSent = false;
+    let wakeConfirmedBySnapDeploy = false;
     let maxAttempts = MAX_NETWORK_RETRIES;
+    const isSnapDeploy = Boolean(parseSnapDeployInfo(target.endpoint));
 
     useBackendStatusStore.getState().setBackendState({
       status: 'connecting',
@@ -314,14 +316,18 @@ async function runBoundedWakeSequence(forceRestart: boolean): Promise<boolean> {
         return true;
       }
 
-      if (outcome.wakingContainer && maxAttempts < MAX_WAKE_ATTEMPTS) {
-        maxAttempts = MAX_WAKE_ATTEMPTS;
-      }
+      const shouldAttemptSnapDeployWake =
+        isSnapDeploy &&
+        !wakeSignalSent &&
+        (outcome.wakingContainer ||
+          outcome.status === 502 ||
+          outcome.status === 504 ||
+          outcome.status === 0);
 
-      if (outcome.wakingContainer && !wakeSignalSent) {
+      if (shouldAttemptSnapDeployWake) {
         wakeSignalSent = true;
         useBackendStatusStore.getState().setBackendState({
-          status: 'waking',
+          status: outcome.wakingContainer ? 'waking' : 'connecting',
           endpoint: target.endpoint,
           isSameOrigin: target.isSameOrigin,
           attempt,
@@ -329,16 +335,18 @@ async function runBoundedWakeSequence(forceRestart: boolean): Promise<boolean> {
           lastError: outcome.error || null,
           lastCheckedAt: Date.now(),
         });
-        await triggerSnapDeployWakeIfNeeded(
+        wakeConfirmedBySnapDeploy = await triggerSnapDeployWakeIfNeeded(
           target.endpoint,
           controller.signal,
         );
       }
 
-      const cap =
-        outcome.wakingContainer || wakeSignalSent
-          ? MAX_WAKE_ATTEMPTS
-          : MAX_NETWORK_RETRIES;
+      const isWaking = outcome.wakingContainer || wakeConfirmedBySnapDeploy;
+      if (isWaking && maxAttempts < MAX_WAKE_ATTEMPTS) {
+        maxAttempts = MAX_WAKE_ATTEMPTS;
+      }
+
+      const cap = isWaking ? MAX_WAKE_ATTEMPTS : MAX_NETWORK_RETRIES;
 
       if (attempt >= cap) {
         syncBackendUnavailable(
@@ -353,14 +361,11 @@ async function runBoundedWakeSequence(forceRestart: boolean): Promise<boolean> {
         return false;
       }
 
-      const delays =
-        outcome.wakingContainer || wakeSignalSent
-          ? WAKE_POLL_DELAYS_MS
-          : NETWORK_RETRY_DELAYS_MS;
+      const delays = isWaking ? WAKE_POLL_DELAYS_MS : NETWORK_RETRY_DELAYS_MS;
       const waitMs = delays[Math.min(attempt - 1, delays.length - 1)];
 
       useBackendStatusStore.getState().setBackendState({
-        status: outcome.wakingContainer || wakeSignalSent ? 'waking' : 'connecting',
+        status: isWaking ? 'waking' : 'connecting',
         endpoint: target.endpoint,
         isSameOrigin: target.isSameOrigin,
         attempt: attempt + 1,
@@ -401,6 +406,35 @@ export function wakeBackendOnStartup(): Promise<boolean> {
 
 export function retryBackendConnection(): Promise<boolean> {
   return runBoundedWakeSequence(true);
+}
+
+export async function ensureBackendAwakeForFeature(
+  waitBudgetMs = 15000,
+): Promise<boolean> {
+  const current = useBackendStatusStore.getState();
+  const target = getResolvedBackendTarget();
+  if (!target.configured) return false;
+  if (current.status === 'connected' && current.endpoint === target.endpoint) {
+    return true;
+  }
+
+  const wakePromise =
+    activeWakePromise && activeWakeEndpoint === target.endpoint
+      ? activeWakePromise
+      : current.status === 'unavailable'
+        ? runBoundedWakeSequence(true)
+        : wakeBackendOnStartup();
+
+  if (waitBudgetMs <= 0) {
+    return false;
+  }
+
+  return await Promise.race([
+    wakePromise,
+    new Promise<boolean>(resolve =>
+      globalThis.setTimeout(() => resolve(false), waitBudgetMs),
+    ),
+  ]);
 }
 
 export function notifyBackendWakingDetected(

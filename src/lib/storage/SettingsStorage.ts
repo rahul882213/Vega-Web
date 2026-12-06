@@ -116,6 +116,12 @@ export function isStaticOrGitHubPagesHost(): boolean {
   );
 }
 
+export function isNetlifyHost(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = window.location.hostname.toLowerCase();
+  return host === 'netlify.app' || host.endsWith('.netlify.app');
+}
+
 export function isDisallowedRemoteBackendHost(hostname: string): boolean {
   const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
   return (
@@ -633,6 +639,17 @@ export const settingsStorage = new SettingsStorage();
 
 const DEFAULT_STATIC_HOST_BACKEND_URL =
   'https://vega-web-5c365.containers.snapdeploy.app';
+const DEFAULT_NETLIFY_FALLBACK_URL = 'https://vegawebs.netlify.app';
+
+export function getNetlifyFallbackBaseUrl(): string {
+  if (isNetlifyHost()) {
+    return '';
+  }
+  if (isStaticOrGitHubPagesHost()) {
+    return DEFAULT_NETLIFY_FALLBACK_URL;
+  }
+  return '';
+}
 
 export function getDefaultRemoteBackendUrl(): string {
   const envUrl =

@@ -1036,7 +1036,31 @@ export function isKnownH2OrCdnHost(targetUrl: string): boolean {
 const workingEdgeIpCache = new Map<string, {at: number; ip: string}>();
 const alternateEdgeIpsCache = new Map<string, {at: number; ips: string[]}>();
 const EDGE_CACHE_TTL_MS = 10 * 60 * 1000;
-const ENV_STREAM_PROXY_URL = String(process.env.STREAM_PROXY_URL || '').trim();
+function resolveOptionalProxyUrl(raw?: string): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed || /\s/.test(trimmed)) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      parsed.protocol === 'http:' ||
+      parsed.protocol === 'https:' ||
+      parsed.protocol === 'socks:' ||
+      parsed.protocol === 'socks4:' ||
+      parsed.protocol === 'socks4a:' ||
+      parsed.protocol === 'socks5:' ||
+      parsed.protocol === 'socks5h:'
+    ) {
+      return trimmed;
+    }
+    return '';
+  } catch {
+    return '';
+  }
+}
+
+const ENV_STREAM_PROXY_URL = resolveOptionalProxyUrl(
+  process.env.STREAM_PROXY_URL,
+);
 const socksAgentCache = new Map<string, http.Agent>();
 
 async function getSocksAgent(proxyUrl: string): Promise<http.Agent> {

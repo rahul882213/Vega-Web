@@ -20,11 +20,21 @@ import {
 
 export type {ProbedStreamInfo};
 
-const parsedEnvPort = Number(process.env.PORT);
-const SERVER_PORT =
-  Number.isFinite(parsedEnvPort) && parsedEnvPort > 0 ? parsedEnvPort : 3000;
-const API_ONLY =
-  String(process.env.API_ONLY || '').trim().toLowerCase() === 'true';
+function resolveServerPort(rawPort = process.env.PORT): number {
+  const trimmed = String(rawPort ?? '').trim();
+  if (!trimmed) return 3000;
+  const parsed = Number(trimmed);
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) {
+    return 3000;
+  }
+  return parsed;
+}
+
+const SERVER_PORT = resolveServerPort();
+const SERVER_HOST = '0.0.0.0';
+const API_ONLY = ['true', '1'].includes(
+  String(process.env.API_ONLY || '').trim().toLowerCase(),
+);
 const RUNTIME_ENV = process.env.K_SERVICE ? 'cloud-run' : 'node-express';
 const execFileAsync = promisify(execFile);
 
@@ -181,7 +191,9 @@ function getProxyOrigin(req: express.Request): string {
     .trim();
   const host = String(
     req.headers['x-forwarded-host'] || req.get('host') || '',
-  ).trim();
+  )
+    .split(',')[0]
+    .trim();
   return host ? `${proto}://${host}` : '';
 }
 
@@ -1803,9 +1815,9 @@ async function startServer() {
     });
   }
 
-  const server = app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, SERVER_HOST, () => {
     console.log(
-      `Vega Web server running on http://0.0.0.0:${PORT} (env=${process.env.NODE_ENV || 'development'}, runtime=${RUNTIME_ENV}, apiOnly=${API_ONLY}, ffmpeg=${FFMPEG_AVAILABLE}, ffprobe=${FFPROBE_AVAILABLE})`,
+      `Vega Web server running on http://${SERVER_HOST}:${PORT} (env=${process.env.NODE_ENV || 'development'}, runtime=${RUNTIME_ENV}, apiOnly=${API_ONLY}, ffmpeg=${FFMPEG_AVAILABLE}, ffprobe=${FFPROBE_AVAILABLE})`,
     );
   });
 

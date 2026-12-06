@@ -30,11 +30,32 @@ function resolveServerPort(rawPort = process.env.PORT): number {
   return parsed;
 }
 
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const DIST_DIR = path.join(__dirname, 'dist');
+const DIST_INDEX_HTML = path.join(DIST_DIR, 'index.html');
+const DEV_INDEX_HTML = path.join(__dirname, 'index.html');
+
+function shouldRunApiOnlyMode(): boolean {
+  const requestedApiOnly = ['true', '1'].includes(
+    String(process.env.API_ONLY || '').trim().toLowerCase(),
+  );
+  if (!requestedApiOnly) return false;
+  const isAiStudioHost =
+    Boolean(process.env.K_SERVICE?.startsWith('ais-')) ||
+    String(process.env.APP_URL || '').includes('.run.app') ||
+    String(process.env.APP_URL || '').includes('ai.studio');
+  if (isAiStudioHost) return false;
+  const hasFrontend =
+    process.env.NODE_ENV !== 'production'
+      ? fs.existsSync(DEV_INDEX_HTML)
+      : fs.existsSync(DIST_INDEX_HTML);
+  return !hasFrontend;
+}
+
 const SERVER_PORT = resolveServerPort();
 const SERVER_HOST = '0.0.0.0';
-const API_ONLY = ['true', '1'].includes(
-  String(process.env.API_ONLY || '').trim().toLowerCase(),
-);
+const API_ONLY = shouldRunApiOnlyMode();
 const RUNTIME_ENV = process.env.K_SERVICE ? 'cloud-run' : 'node-express';
 const execFileAsync = promisify(execFile);
 
@@ -49,9 +70,6 @@ function checkBinaryAvailable(bin: string, flag = '-version'): boolean {
 
 const FFMPEG_AVAILABLE = checkBinaryAvailable('ffmpeg', '-version');
 const FFPROBE_AVAILABLE = checkBinaryAvailable('ffprobe', '-version');
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
 
 function buildLoopbackStreamUrl(
   targetUrl: string,
@@ -1795,17 +1813,20 @@ async function startServer() {
         apiOnly: true,
       });
     });
-  } else {
-    const distPath = path.join(__dirname, 'dist');
-    const indexHtmlPath = path.join(distPath, 'index.html');
-    if (fs.existsSync(distPath)) {
-      app.use(express.static(distPath));
-    }
+  } else if (fs.existsSync(DIST_INDEX_HTML)) {
+    app.use(express.static(DIST_DIR));
     app.get('*', (_req, res) => {
-      if (fs.existsSync(indexHtmlPath)) {
-        res.sendFile(indexHtmlPath);
-        return;
-      }
+      res.sendFile(DIST_INDEX_HTML);
+    });
+  } else if (fs.existsSync(DEV_INDEX_HTML)) {
+    const {createServer: createViteServer} = await import('vite');
+    const vite = await createViteServer({
+      server: {middlewareMode: true},
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    app.get('*', (_req, res) => {
       res.status(200).json({
         ok: true,
         service: 'vega-web-server',

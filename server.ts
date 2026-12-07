@@ -535,7 +535,9 @@ async function startServer() {
       : targetUrl;
     const headerStr = useLoopback ? '' : buildFfmpegHeadersArg(customHeaders);
 
-    let useSoftwareVideoTranscode = requestedMode === 'sw' || requestedMode === 'transcode';
+    const allowHevcCopy = String(req.query.allowHevc || '').trim() === '1';
+    let useSoftwareVideoTranscode =
+      requestedMode === 'sw' || requestedMode === 'transcode';
     let videoCodec = '';
     if (requestedMode === 'auto') {
       try {
@@ -547,11 +549,11 @@ async function startServer() {
         if (videoCodec) {
           res.setHeader('X-Video-Codec', videoCodec);
         }
-        if (
-          videoCodec &&
-          videoCodec !== 'h264' &&
-          videoCodec !== 'avc1'
-        ) {
+        const normalizedCodec = String(videoCodec || '').toLowerCase();
+        const isDirectlyMuxableCodec =
+          /^(h264|avc|avc1|vp9|vp09|av1|av01)$/.test(normalizedCodec) ||
+          (allowHevcCopy && /^(hevc|h265|hev1|hvc1)$/.test(normalizedCodec));
+        if (normalizedCodec && !isDirectlyMuxableCodec) {
           useSoftwareVideoTranscode = true;
         }
       } catch {

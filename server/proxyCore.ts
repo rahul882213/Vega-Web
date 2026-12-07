@@ -1129,21 +1129,53 @@ function createHostScopedLookup(targetHost: string, overrideIp: string) {
   };
 }
 
+const ipScopedHttpAgentCache = new Map<string, http.Agent>();
+const ipScopedHttpsAgentCache = new Map<string, https.Agent>();
+const MAX_IP_SCOPED_AGENTS = 128;
+
 function createIpScopedHttpAgent(targetHost: string, overrideIp: string) {
   if (!overrideIp) return httpAgent;
-  return new http.Agent({
+  const cacheKey = `${targetHost.toLowerCase()}|${overrideIp}`;
+  const existing = ipScopedHttpAgentCache.get(cacheKey);
+  if (existing) return existing;
+  const agent = new http.Agent({
     keepAlive: true,
+    maxSockets: 16,
+    maxFreeSockets: 4,
     lookup: createHostScopedLookup(targetHost, overrideIp) as any,
   });
+  if (ipScopedHttpAgentCache.size >= MAX_IP_SCOPED_AGENTS) {
+    const oldestKey = ipScopedHttpAgentCache.keys().next().value;
+    if (oldestKey) {
+      ipScopedHttpAgentCache.get(oldestKey)?.destroy();
+      ipScopedHttpAgentCache.delete(oldestKey);
+    }
+  }
+  ipScopedHttpAgentCache.set(cacheKey, agent);
+  return agent;
 }
 
 function createIpScopedHttpsAgent(targetHost: string, overrideIp: string) {
   if (!overrideIp) return httpsAgent;
-  return new https.Agent({
+  const cacheKey = `${targetHost.toLowerCase()}|${overrideIp}`;
+  const existing = ipScopedHttpsAgentCache.get(cacheKey);
+  if (existing) return existing;
+  const agent = new https.Agent({
     rejectUnauthorized: false,
     keepAlive: true,
+    maxSockets: 16,
+    maxFreeSockets: 4,
     lookup: createHostScopedLookup(targetHost, overrideIp) as any,
   });
+  if (ipScopedHttpsAgentCache.size >= MAX_IP_SCOPED_AGENTS) {
+    const oldestKey = ipScopedHttpsAgentCache.keys().next().value;
+    if (oldestKey) {
+      ipScopedHttpsAgentCache.get(oldestKey)?.destroy();
+      ipScopedHttpsAgentCache.delete(oldestKey);
+    }
+  }
+  ipScopedHttpsAgentCache.set(cacheKey, agent);
+  return agent;
 }
 
 async function resolveAlternateEdgeIps(hostname: string): Promise<string[]> {
@@ -2018,6 +2050,75 @@ export async function executeApiProxy(
   };
 }
 
+const h2StreamSessionPool = new Map<
+  string,
+  {client: http2.ClientHttp2Session; lastUsedAt: number}
+>();
+const H2_SESSION_TTL_MS = 45_000;
+const MAX_H2_SESSIONS = 48;
+
+function getOrCreateH2StreamSession(
+  origin: string,
+  targetHost: string,
+  overrideIp: string,
+): {client: http2.ClientHttp2Session; isPooled: boolean} {
+  const key = `${origin}|${overrideIp}`;
+  const now = Date.now();
+  const cached = h2StreamSessionPool.get(key);
+  if (
+    cached &&
+    now - cached.lastUsedAt < H2_SESSION_TTL_MS &&
+    !cached.client.closed &&
+    !cached.client.destroyed
+  ) {
+    cached.lastUsedAt = now;
+    return {client: cached.client, isPooled: true};
+  }
+  if (cached) {
+    h2StreamSessionPool.delete(key);
+    try {
+      cached.client.close();
+    } catch {}
+  }
+
+  const connectOpts: any = {
+    rejectUnauthorized: false,
+    ...(overrideIp
+      ? {lookup: createHostScopedLookup(targetHost, overrideIp)}
+      : {}),
+  };
+  const client = http2.connect(origin, connectOpts);
+
+  const evict = () => {
+    const cur = h2StreamSessionPool.get(key);
+    if (cur && cur.client === client) {
+      h2StreamSessionPool.delete(key);
+    }
+  };
+  client.once('close', evict);
+  client.once('goaway', evict);
+  client.once('error', evict);
+  client.setTimeout(H2_SESSION_TTL_MS, () => {
+    evict();
+    try {
+      client.close();
+    } catch {}
+  });
+
+  if (h2StreamSessionPool.size >= MAX_H2_SESSIONS) {
+    const oldestKey = h2StreamSessionPool.keys().next().value;
+    if (oldestKey) {
+      const oldest = h2StreamSessionPool.get(oldestKey);
+      h2StreamSessionPool.delete(oldestKey);
+      try {
+        oldest?.client.close();
+      } catch {}
+    }
+  }
+  h2StreamSessionPool.set(key, {client, lastUsedAt: now});
+  return {client, isPooled: true};
+}
+
 export function openHttp2Stream(
   targetUrl: string,
   outgoingHeaders: Record<string, string>,
@@ -2032,29 +2133,30 @@ export function openHttp2Stream(
     const timer = setTimeout(() => {
       if (!settled) {
         settled = true;
-        h2Req?.destroy();
-        client?.close();
+        try {
+          h2Req?.destroy();
+        } catch {}
         reject(new Error('HTTP/2 stream timeout'));
       }
     }, 15000);
 
     try {
       const parsed = assertSafePublicHttpUrl(targetUrl);
-      const connectOpts: any = {
-        rejectUnauthorized: false,
-        ...(overrideIp
-          ? {lookup: createHostScopedLookup(parsed.hostname, overrideIp)}
-          : {}),
-      };
-      client = http2.connect(parsed.origin, connectOpts);
+      const pooled = getOrCreateH2StreamSession(
+        parsed.origin,
+        parsed.hostname,
+        overrideIp,
+      );
+      client = pooled.client;
 
-      client.on('error', err => {
+      const onClientError = (err: Error) => {
         if (!settled) {
           settled = true;
           clearTimeout(timer);
           reject(err);
         }
-      });
+      };
+      client.once('error', onClientError);
 
       const h2Headers: Record<string, string> = {
         ':method': method === 'HEAD' ? 'HEAD' : 'GET',
@@ -2083,6 +2185,7 @@ export function openHttp2Stream(
       h2Req = client.request(h2Headers);
 
       h2Req.on('response', respHeaders => {
+        client?.removeListener('error', onClientError);
         if (settled) return;
         const statusCode = Number(respHeaders[':status'] || 200);
         if (respHeaders['set-cookie']) {
@@ -2097,8 +2200,9 @@ export function openHttp2Stream(
         ) {
           settled = true;
           clearTimeout(timer);
-          h2Req?.destroy();
-          client?.close();
+          try {
+            h2Req?.destroy();
+          } catch {}
           const redirectUrl = assertSafePublicHttpUrl(
             new URL(String(respHeaders['location']), targetUrl).toString(),
           ).toString();
@@ -2147,20 +2251,15 @@ export function openHttp2Stream(
             try {
               h2Req?.destroy();
             } catch {}
-            try {
-              client?.close();
-            } catch {}
           },
         });
       });
 
       h2Req.on('error', err => {
+        client?.removeListener('error', onClientError);
         if (!settled) {
           settled = true;
           clearTimeout(timer);
-          try {
-            client?.close();
-          } catch {}
           reject(err);
         }
       });
@@ -2168,9 +2267,6 @@ export function openHttp2Stream(
       if (!settled) {
         settled = true;
         clearTimeout(timer);
-        try {
-          client?.close();
-        } catch {}
         reject(err);
       }
     }
@@ -2920,8 +3016,35 @@ export async function prepareStreamProxyResponse(params: {
     };
   }
 
-  // Peek first chunk on non-download 2xx media/segment streams so HTML challenge pages or ZIP archives never reach the player as video bytes
-  if (!isDownload && upstream.status >= 200 && upstream.status < 300) {
+  const isConfirmedBinarySegment =
+    !isM3u8 &&
+    !isMpd &&
+    !isTextSub &&
+    !cfMitigated.includes('challenge') &&
+    (contentType.includes('video/mp2t') ||
+      contentType.includes('video/iso.segment') ||
+      contentType.includes('audio/mp4') ||
+      contentType.includes('audio/aac') ||
+      ((lowerFinalPath.endsWith('.ts') ||
+        lowerFinalPath.endsWith('.m4s') ||
+        lowerFinalPath.endsWith('.m4f') ||
+        lowerFinalPath.endsWith('.cmfv') ||
+        lowerFinalPath.endsWith('.cmfa') ||
+        lowerTargetPath.endsWith('.ts') ||
+        lowerTargetPath.endsWith('.m4s')) &&
+        !contentType.includes('text/') &&
+        !contentType.includes('html') &&
+        !contentType.includes('json') &&
+        !contentType.includes('zip')));
+
+  // Peek first chunk on ambiguous/container 2xx streams so HTML challenge pages or ZIP archives never reach the player;
+  // confirmed HLS/DASH binary segments stream zero-copy directly to avoid per-segment PassThrough latency.
+  if (
+    !isDownload &&
+    !isConfirmedBinarySegment &&
+    upstream.status >= 200 &&
+    upstream.status < 300
+  ) {
     const peeked = await peekFirstStreamChunk(upstream.stream, upstream.destroy);
     if (peeked.firstChunk && peeked.firstChunk.length > 0) {
       const sampleText = peeked.firstChunk.slice(0, 2048).toString('utf8');

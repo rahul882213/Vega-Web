@@ -64,6 +64,13 @@ import {
   syncBackendHealthOk,
   wakeBackendOnStartup,
 } from '../lib/services/backendWakeup';
+import {
+  attachVideoFrameMonitor,
+  createOptimizedHlsConfig,
+  isBrowserHevcSupported,
+  probeBrowserCodecSupport,
+  type FrameMonitorHandle,
+} from '../lib/video/playbackPerf';
 
 interface AudioTrackItem {
   id: number;
@@ -253,16 +260,33 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
   const seekScrubDraggingRef = useRef<boolean>(false);
   const seekScrubCommittedRef = useRef<boolean>(false);
 
+  const rawTimeRef = useRef<number>(0);
+  const bufferedEndRef = useRef<number>(0);
+  const rawDurationRef = useRef<number>(0);
+  const pendingSeekTimeRef = useRef<number | null>(null);
+  const transcodeOffsetRef = useRef<number>(0);
+  const showTimeRemainingRef = useRef<boolean>(false);
+  const isUsingTranscodeEngineRef = useRef<boolean>(false);
+
+  const progressBarRef = useRef<HTMLDivElement>(null);
+  const bufferedBarRef = useRef<HTMLDivElement>(null);
+  const seekThumbRef = useRef<HTMLDivElement>(null);
+  const currentTimeLabelRef = useRef<HTMLButtonElement>(null);
+  const remainingTimeLabelRef = useRef<HTMLButtonElement>(null);
+  const frameMonitorRef = useRef<FrameMonitorHandle | null>(null);
+
   const [isPlaying, setIsPlaying] = useState(false);
   const [isBuffering, setIsBuffering] = useState(false);
-  const [rawVideoTime, setRawVideoTime] = useState(0);
   const [rawVideoDuration, setRawVideoDuration] = useState(0);
   const [probedDuration, setProbedDuration] = useState(0);
   const [transcodeRequestStart, setTranscodeRequestStart] = useState(0);
   const [transcodeOffset, setTranscodeOffset] = useState(0);
   const [transcodeSeekNonce, setTranscodeSeekNonce] = useState(0);
   const [pendingSeekTime, setPendingSeekTime] = useState<number | null>(null);
-  const [bufferedEnd, setBufferedEnd] = useState(0);
+  const [activeSkipInterval, setActiveSkipInterval] = useState<
+    {label: string; startTime: number; endTime: number} | undefined
+  >(undefined);
+  const activeSkipKeyRef = useRef<string>('');
 
   const [volume, setVolume] = useState(1);
   const [isMuted, setIsMuted] = useState(false);
@@ -455,12 +479,19 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     decoderMode,
     transcodeAvailable,
   ]);
+  isUsingTranscodeEngineRef.current = isUsingTranscodeEngine;
+  transcodeOffsetRef.current = transcodeOffset;
+  pendingSeekTimeRef.current = pendingSeekTime;
+  showTimeRemainingRef.current = showTimeRemaining;
 
-  const engineTime = isUsingTranscodeEngine
-    ? transcodeOffset + rawVideoTime
-    : rawVideoTime;
-  const currentTime =
-    pendingSeekTime !== null ? pendingSeekTime : engineTime;
+  const getCurrentEffectiveTime = useCallback(() => {
+    if (pendingSeekTimeRef.current !== null) {
+      return pendingSeekTimeRef.current;
+    }
+    return isUsingTranscodeEngineRef.current
+      ? transcodeOffsetRef.current + rawTimeRef.current
+      : rawTimeRef.current;
+  }, []);
 
   const duration = useMemo(() => {
     if (probedDuration > 0) return probedDuration;
@@ -479,6 +510,51 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
   useEffect(() => {
     latestDurationRef.current = duration;
   }, [duration]);
+
+  const syncTimelineDom = useCallback(() => {
+    const dur = latestDurationRef.current;
+    const pos = getCurrentEffectiveTime();
+    const rawBuf = bufferedEndRef.current;
+    const effBuf = isUsingTranscodeEngineRef.current
+      ? transcodeOffsetRef.current + rawBuf
+      : rawBuf;
+    const progressPct =
+      dur > 0 ? Math.min(100, Math.max(0, (pos / dur) * 100)) : 0;
+    const bufferedPct =
+      dur > 0 ? Math.min(100, Math.max(0, (effBuf / dur) * 100)) : 0;
+
+    if (progressBarRef.current) {
+      progressBarRef.current.style.width = `${progressPct}%`;
+    }
+    if (seekThumbRef.current) {
+      seekThumbRef.current.style.left = `${progressPct}%`;
+    }
+    if (bufferedBarRef.current) {
+      bufferedBarRef.current.style.width = `${bufferedPct}%`;
+    }
+    if (currentTimeLabelRef.current) {
+      currentTimeLabelRef.current.textContent = formatTime(pos, dur >= 3600);
+    }
+    if (remainingTimeLabelRef.current) {
+      remainingTimeLabelRef.current.textContent =
+        dur > 0
+          ? showTimeRemainingRef.current
+            ? `-${formatTime(Math.max(0, dur - pos), dur >= 3600)}`
+            : formatTime(dur, dur >= 3600)
+          : '--:--';
+    }
+  }, [getCurrentEffectiveTime]);
+
+  useEffect(() => {
+    syncTimelineDom();
+  }, [
+    showControls,
+    duration,
+    pendingSeekTime,
+    transcodeOffset,
+    showTimeRemaining,
+    syncTimelineDom,
+  ]);
 
   const transcodeAvailableRef = useRef<boolean | null>(transcodeAvailable);
   transcodeAvailableRef.current = transcodeAvailable;
@@ -556,14 +632,17 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
       pausedAtPositionRef.current = reqStart;
       isSeekingRef.current = true;
       pendingSeekTargetRef.current = reqStart;
+      pendingSeekTimeRef.current = reqStart;
       setPendingSeekTime(reqStart);
       setIsBuffering(true);
-      setRawVideoTime(0);
-      setBufferedEnd(0);
+      rawTimeRef.current = 0;
+      bufferedEndRef.current = 0;
       setTranscodeRequestStart(reqStart);
+      transcodeOffsetRef.current = reqStart;
       setTranscodeOffset(reqStart);
+      syncTimelineDom();
     },
-    [],
+    [syncTimelineDom],
   );
 
   // Fast-check backend FFmpeg capability cleanly using backendStatusStore so sleeping/unavailable remote backends do not stall playback
@@ -646,15 +725,19 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     setTranscodeSeekNonce(0);
     isSeekingRef.current = false;
     pendingSeekTargetRef.current = null;
+    pendingSeekTimeRef.current = null;
     lastRequestedDirectSeekRef.current = 0;
     stallRecoveryKeyRef.current = '';
     desiredPlayingRef.current = true;
+    rawTimeRef.current = 0;
+    bufferedEndRef.current = 0;
+    rawDurationRef.current = 0;
+    activeSkipKeyRef.current = '';
+    setActiveSkipInterval(undefined);
     setPendingSeekTime(null);
     setPlaybackError(null);
-    setRawVideoTime(0);
     setRawVideoDuration(0);
     setProbedDuration(0);
-    setBufferedEnd(0);
     setProbedAudioTracks([]);
     setProbedSubTracks([]);
     setProbedResolution('');
@@ -883,29 +966,40 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
             }),
           );
         }
-        // Switch to FFmpeg remux/transcode only when codec/container requires it, preserving current position
-        const hasIncompatibleAudio =
-          Array.isArray(info.audioTracks) &&
-          info.audioTracks.some((a: any) =>
-            /eac3|ac3|dts|truehd|flac/i.test(String(a.codec || '')),
-          );
-        const isHevc = /hevc|h265|vp9|av1/i.test(String(info.videoCodec || ''));
-        const isMkvFormat = String(info.formatName || '').includes('matroska');
-        if (hasIncompatibleAudio || isHevc || isMkvFormat) {
-          const targetMode: DecoderMode = isHevc ? 'sw' : 'hw';
+        // Switch to FFmpeg remux/transcode only when browser codec/container capability actually requires it.
+        // Never interrupt VP9/AV1/supported HEVC direct playback with slow CPU transcoding!
+        const codecDecision = probeBrowserCodecSupport(
+          info.videoCodec,
+          Array.isArray(info.audioTracks)
+            ? info.audioTracks.map((a: any) => String(a.codec || ''))
+            : [],
+          String(info.formatName || ''),
+        );
+        const videoEl = videoRef.current;
+        const alreadyDecodingSmoothly = Boolean(
+          videoEl &&
+            !videoEl.error &&
+            videoEl.readyState >= 3 &&
+            videoEl.videoWidth > 0 &&
+            !codecDecision.incompatibleAudio,
+        );
+        if (codecDecision.recommendedMode !== 'direct' && !alreadyDecodingSmoothly) {
+          const targetMode: DecoderMode = codecDecision.recommendedMode;
           const curPos = Math.floor(
             latestPositionRef.current > 5
               ? latestPositionRef.current
-              : videoRef.current?.currentTime || 0,
+              : videoEl?.currentTime || 0,
           );
           setDecoderMode(prev => {
             if (prev === 'direct') {
               setTranscodeRequestStart(curPos);
+              transcodeOffsetRef.current = curPos;
               setTranscodeOffset(curPos);
               return targetMode;
             }
-            if (isHevc && prev === 'hw') {
+            if (targetMode === 'sw' && prev === 'hw') {
               setTranscodeRequestStart(curPos);
+              transcodeOffsetRef.current = curPos;
               setTranscodeOffset(curPos);
               return 'sw';
             }
@@ -1191,6 +1285,9 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
       mode: decoderMode === 'sw' ? 'sw' : 'auto',
       v: String(transcodeSeekNonce),
     });
+    if (decoderMode !== 'sw' && isBrowserHevcSupported()) {
+      params.set('allowHevc', '1');
+    }
     if (encodedStreamHeaders) {
       params.set('headers', encodedStreamHeaders);
     }
@@ -1271,6 +1368,8 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
         streaming: {
           enableManifestTimescaleMismatchFix: true,
           buffer: {
+            bufferTimeAtTopQuality: 20,
+            bufferTimeAtTopQualityLongForm: 30,
             fastSwitchEnabled: true,
             flushBufferAtTrackSwitch: true,
             enableSeekDecorrelationFix: true,
@@ -1424,34 +1523,30 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
       );
     } else if (isHlsStream && Hls.isSupported()) {
       video.removeAttribute('src');
-      const hls = new Hls({
-        enableWorker: true,
-        backBufferLength: 60,
-        startPosition: resumeTargetPos > 5 ? resumeTargetPos : -1,
-        lowLatencyMode: false,
-        stretchShortVideoTrack: false,
-        maxAudioFramesDrift: 1,
-        forceKeyFrameOnDiscontinuity: true,
-        nudgeOnVideoHole: true,
-        xhrSetup: (xhr, reqUrl) => {
-          if (
-            !useRawUrlFallbackRef.current &&
-            reqUrl &&
-            !reqUrl.startsWith('blob:') &&
-            !reqUrl.includes('/api/stream-proxy')
-          ) {
-            const params = new URLSearchParams({url: reqUrl});
-            if (encodedStreamHeadersRef.current) {
-              params.set('headers', encodedStreamHeadersRef.current);
+      const hls = new Hls(
+        createOptimizedHlsConfig({
+          startPosition: resumeTargetPos > 5 ? resumeTargetPos : -1,
+          isShortForm: false,
+          xhrSetup: (xhr, reqUrl) => {
+            if (
+              !useRawUrlFallbackRef.current &&
+              reqUrl &&
+              !reqUrl.startsWith('blob:') &&
+              !reqUrl.includes('/api/stream-proxy')
+            ) {
+              const params = new URLSearchParams({url: reqUrl});
+              if (encodedStreamHeadersRef.current) {
+                params.set('headers', encodedStreamHeadersRef.current);
+              }
+              xhr.open(
+                'GET',
+                `${streamProxyBaseRef.current}/api/stream-proxy?${params.toString()}`,
+                true,
+              );
             }
-            xhr.open(
-              'GET',
-              `${streamProxyBaseRef.current}/api/stream-proxy?${params.toString()}`,
-              true,
-            );
-          }
-        },
-      });
+          },
+        }),
+      );
       hlsRef.current = hls;
 
       hls.loadSource(resolvedVideoUrl);
@@ -1678,6 +1773,22 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
       }
     };
   }, [resolvedVideoUrl, streamSelectionRevision]);
+
+  // Attach requestVideoFrameCallback monitor once to the stable <video> element (zero React re-renders!)
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    const handle = attachVideoFrameMonitor(video, 'player');
+    frameMonitorRef.current = handle;
+    return () => {
+      handle.detach();
+      frameMonitorRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    frameMonitorRef.current?.reset();
+  }, [resolvedVideoUrl]);
 
   // Stall watchdog for transcode HTTP streams (recovers silently if chunked pipe closed during a long pause)
   useEffect(() => {
@@ -1976,11 +2087,13 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
         if (canSeekInsideCurrentStream) {
           isSeekingRef.current = true;
           pendingSeekTargetRef.current = clamped;
+          pendingSeekTimeRef.current = clamped;
           setPendingSeekTime(clamped);
           latestPositionRef.current = clamped;
           pausedAtPositionRef.current = clamped;
           video.currentTime = relTarget;
-          setRawVideoTime(relTarget);
+          rawTimeRef.current = relTarget;
+          syncTimelineDom();
           persistProgressNow(clamped, maxDur, true);
         } else {
           restartTranscodeAt(clamped, desiredPlayingRef.current);
@@ -1992,6 +2105,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
       if (isDashStream && dashRef.current) {
         isSeekingRef.current = true;
         pendingSeekTargetRef.current = clamped;
+        pendingSeekTimeRef.current = clamped;
         setPendingSeekTime(clamped);
         latestPositionRef.current = clamped;
         pausedAtPositionRef.current = clamped;
@@ -2000,7 +2114,8 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
         } catch {
           video.currentTime = clamped;
         }
-        setRawVideoTime(clamped);
+        rawTimeRef.current = clamped;
+        syncTimelineDom();
         persistProgressNow(clamped, maxDur, true);
         return;
       }
@@ -2008,9 +2123,11 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
       if (video.readyState === 0) {
         pendingDirectResumeRef.current = clamped;
         pendingSeekTargetRef.current = clamped;
+        pendingSeekTimeRef.current = clamped;
         setPendingSeekTime(clamped);
         latestPositionRef.current = clamped;
         pausedAtPositionRef.current = clamped;
+        syncTimelineDom();
         return;
       }
 
@@ -2026,8 +2143,10 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
           }
           isSeekingRef.current = false;
           pendingSeekTargetRef.current = null;
+          pendingSeekTimeRef.current = null;
           setPendingSeekTime(null);
-          setRawVideoTime(video.currentTime);
+          rawTimeRef.current = video.currentTime;
+          syncTimelineDom();
           showToast('Seeking is not supported by this server — try switching server');
           return;
         }
@@ -2036,11 +2155,14 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
       lastRequestedDirectSeekRef.current = !isHlsStream ? clamped : 0;
       isSeekingRef.current = true;
       pendingSeekTargetRef.current = clamped;
+      pendingSeekTimeRef.current = clamped;
       setPendingSeekTime(clamped);
       setIsBuffering(true);
       latestPositionRef.current = clamped;
       pausedAtPositionRef.current = clamped;
       video.currentTime = clamped;
+      rawTimeRef.current = clamped;
+      syncTimelineDom();
       persistProgressNow(clamped, maxDur, true);
     },
     [
@@ -2055,18 +2177,19 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
       transcodeAvailable,
       isLocalBlob,
       showToast,
+      syncTimelineDom,
     ],
   );
 
   const seekBy = useCallback(
     (deltaSec: number, side?: 'left' | 'right') => {
-      seekTo(currentTime + deltaSec);
+      seekTo(getCurrentEffectiveTime() + deltaSec);
       if (side) {
         setSkipFeedback({side, seconds: Math.abs(deltaSec)});
         setTimeout(() => setSkipFeedback(null), 650);
       }
     },
-    [currentTime, seekTo],
+    [getCurrentEffectiveTime, seekTo],
   );
 
   const togglePlay = () => {
@@ -2107,12 +2230,15 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
   };
 
   const cycleDecoderMode = () => {
-    const savedPos = Math.floor(latestPositionRef.current || currentTime);
+    const savedPos = Math.floor(
+      latestPositionRef.current || getCurrentEffectiveTime(),
+    );
     const order: DecoderMode[] = ['hw', 'sw', 'direct'];
     const next = order[(order.indexOf(decoderMode) + 1) % order.length];
     if (next === 'direct') {
       pendingDirectResumeRef.current = savedPos;
       setTranscodeRequestStart(0);
+      transcodeOffsetRef.current = 0;
       setTranscodeOffset(0);
     } else {
       restartTranscodeAt(savedPos, desiredPlayingRef.current);
@@ -2170,7 +2296,9 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
   };
 
   const handleSelectAudioTrack = (track: AudioTrackItem) => {
-    const savedPos = Math.floor(latestPositionRef.current || currentTime);
+    const savedPos = Math.floor(
+      latestPositionRef.current || getCurrentEffectiveTime(),
+    );
     setSelectedAudioTrackId(track.id);
     if (track.source === 'hls' && hlsRef.current) {
       hlsRef.current.audioTrack = track.id;
@@ -2248,28 +2376,6 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     setSettingsOpen(true);
   };
 
-  const activeSkipInterval = useMemo(() => {
-    const skips =
-      selectedStream.skip || activeEpisode?.skip || routeParams.skip || [];
-    for (const s of skips) {
-      const start = s.startTime ?? s.from;
-      const end = s.endTime ?? s.to;
-      if (
-        typeof start === 'number' &&
-        typeof end === 'number' &&
-        currentTime >= start &&
-        currentTime < end
-      ) {
-        return {
-          label: s.type || s.title || 'Intro',
-          startTime: start,
-          endTime: end,
-        };
-      }
-    }
-    return undefined;
-  }, [selectedStream.skip, activeEpisode?.skip, routeParams.skip, currentTime]);
-
   const allSkipIntervals = useMemo(() => {
     const raw =
       selectedStream.skip || activeEpisode?.skip || routeParams.skip || [];
@@ -2282,20 +2388,45 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
       .filter(s => s.to > s.from);
   }, [selectedStream.skip, activeEpisode?.skip, routeParams.skip]);
 
+  const updateActiveSkipForTime = useCallback(
+    (pos: number) => {
+      let nextMatched:
+        | {label: string; startTime: number; endTime: number}
+        | undefined;
+      let nextKey = '';
+      for (const sk of allSkipIntervals) {
+        if (pos >= sk.from && pos < sk.to) {
+          nextMatched = {
+            label: sk.label,
+            startTime: sk.from,
+            endTime: sk.to,
+          };
+          nextKey = `${sk.label}:${sk.from}:${sk.to}`;
+          break;
+        }
+      }
+      if (nextKey !== activeSkipKeyRef.current) {
+        activeSkipKeyRef.current = nextKey;
+        setActiveSkipInterval(nextMatched);
+      }
+    },
+    [allSkipIntervals],
+  );
+
   const hasNextEpisode =
     Boolean(routeParams.linkList) &&
     episodeIndex + 1 < routeParams.linkList.length;
 
   const videoFitClass =
     resizeMode === 'cover'
-      ? 'w-full h-full object-cover transition-transform duration-200'
+      ? 'w-full h-full object-cover transform-gpu'
       : resizeMode === 'zoom'
-        ? 'w-full h-full object-cover scale-[1.22] transition-transform duration-200'
+        ? 'w-full h-full object-cover scale-[1.22] transform-gpu'
         : resizeMode === 'stretch'
-          ? 'w-full h-full object-fill transition-transform duration-200'
+          ? 'w-full h-full object-fill transform-gpu'
           : resizeMode === 'contain'
-            ? 'w-full h-full object-none transition-transform duration-200'
-            : 'w-full h-full object-contain transition-transform duration-200';
+            ? 'w-full h-full object-none transform-gpu'
+            : 'w-full h-full object-contain transform-gpu';
 
   const resizeLabel =
     PLAYER_RESIZE_MODES.find(m => m.mode === resizeMode)?.label || 'Fit';
@@ -2315,8 +2446,11 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
         ? `${selectedStream.quality}p`
         : probedResolution || selectedStream.server || 'Server';
 
+  const snapshotEffectiveTime = getCurrentEffectiveTime();
   const progressPercent =
-    duration > 0 ? Math.min(100, Math.max(0, (currentTime / duration) * 100)) : 0;
+    duration > 0
+      ? Math.min(100, Math.max(0, (snapshotEffectiveTime / duration) * 100))
+      : 0;
 
   const bufferedPercent =
     duration > 0
@@ -2325,8 +2459,8 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
           Math.max(
             0,
             ((isUsingTranscodeEngine
-              ? transcodeOffset + bufferedEnd
-              : bufferedEnd) /
+              ? transcodeOffset + bufferedEndRef.current
+              : bufferedEndRef.current) /
               duration) *
               100,
           ),
@@ -2399,13 +2533,20 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
         ref={videoRef}
         crossOrigin={isCorsSafeVideoSource ? 'anonymous' : undefined}
         className={videoFitClass}
+        preload="auto"
         playsInline
         onLoadedMetadata={e => {
           const v = e.currentTarget;
           if (v.videoWidth > 0 && v.videoHeight > 0) {
             setVideoDimensions({width: v.videoWidth, height: v.videoHeight});
           }
-          if (v.duration && Number.isFinite(v.duration) && v.duration < 86400) {
+          if (
+            v.duration &&
+            Number.isFinite(v.duration) &&
+            v.duration < 86400 &&
+            Math.abs(v.duration - rawDurationRef.current) > 0.25
+          ) {
+            rawDurationRef.current = v.duration;
             setRawVideoDuration(v.duration);
           }
           if (!isHlsStream && !isDashStream) {
@@ -2422,6 +2563,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
               if (canSeekNow) {
                 isSeekingRef.current = true;
                 pendingSeekTargetRef.current = resumeTarget;
+                pendingSeekTimeRef.current = resumeTarget;
                 setPendingSeekTime(resumeTarget);
                 v.currentTime = resumeTarget;
               }
@@ -2436,19 +2578,32 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
         }}
         onLoadedData={e => {
           const v = e.currentTarget;
-          if (v.duration && Number.isFinite(v.duration) && v.duration < 86400) {
+          if (
+            v.duration &&
+            Number.isFinite(v.duration) &&
+            v.duration < 86400 &&
+            Math.abs(v.duration - rawDurationRef.current) > 0.25
+          ) {
+            rawDurationRef.current = v.duration;
             setRawVideoDuration(v.duration);
           }
           if (isUsingTranscodeEngine && v.readyState >= 2) {
             isSeekingRef.current = false;
             pendingSeekTargetRef.current = null;
+            pendingSeekTimeRef.current = null;
             setPendingSeekTime(null);
             setIsBuffering(false);
           }
         }}
         onDurationChange={e => {
           const v = e.currentTarget;
-          if (v.duration && Number.isFinite(v.duration) && v.duration < 86400) {
+          if (
+            v.duration &&
+            Number.isFinite(v.duration) &&
+            v.duration < 86400 &&
+            Math.abs(v.duration - rawDurationRef.current) > 0.25
+          ) {
+            rawDurationRef.current = v.duration;
             setRawVideoDuration(v.duration);
           }
         }}
@@ -2470,6 +2625,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
               Math.abs(actualRaw - requested) > 15
             ) {
               pendingSeekTargetRef.current = null;
+              pendingSeekTimeRef.current = null;
               setPendingSeekTime(null);
               if (transcodeAvailableRef.current === true && !isLocalBlob) {
                 setDecoderMode('hw');
@@ -2477,22 +2633,26 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
                 showToast('Server rejected direct seek — switching to HW Remux');
                 return;
               }
-              setRawVideoTime(actualRaw);
+              rawTimeRef.current = actualRaw;
               latestPositionRef.current = actualRaw;
               pausedAtPositionRef.current = actualRaw;
+              syncTimelineDom();
               showToast('Seeking is not supported by this server — try switching server');
               return;
             }
           }
 
           pendingSeekTargetRef.current = null;
+          pendingSeekTimeRef.current = null;
           setPendingSeekTime(null);
-          setRawVideoTime(actualRaw);
+          rawTimeRef.current = actualRaw;
           const effectiveActual = isUsingTranscodeEngine
             ? transcodeOffset + actualRaw
             : actualRaw;
           latestPositionRef.current = effectiveActual;
           pausedAtPositionRef.current = effectiveActual;
+          syncTimelineDom();
+          updateActiveSkipForTime(effectiveActual);
           const effectiveDur =
             probedDuration ||
             (Number.isFinite(v.duration) && v.duration < 86400 ? v.duration : 0);
@@ -2533,6 +2693,8 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
                   : v.currentTime;
             latestPositionRef.current = pos;
             pausedAtPositionRef.current = pos;
+            rawTimeRef.current = v.currentTime;
+            syncTimelineDom();
             const effectiveDur =
               probedDuration ||
               (Number.isFinite(v.duration) && v.duration < 86400 ? v.duration : 0);
@@ -2550,6 +2712,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
           setPlaybackError(null);
           isSeekingRef.current = false;
           pendingSeekTargetRef.current = null;
+          pendingSeekTimeRef.current = null;
           setPendingSeekTime(null);
           stallRecoveryKeyRef.current = '';
           e.currentTarget.playbackRate = playbackSpeedRef.current;
@@ -2571,6 +2734,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
             ) {
               isSeekingRef.current = true;
               pendingSeekTargetRef.current = target;
+              pendingSeekTimeRef.current = target;
               setPendingSeekTime(target);
               v.currentTime = target;
             }
@@ -2578,26 +2742,34 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
           if (isUsingTranscodeEngine) {
             isSeekingRef.current = false;
             pendingSeekTargetRef.current = null;
+            pendingSeekTimeRef.current = null;
             setPendingSeekTime(null);
           }
         }}
         onTimeUpdate={e => {
           const v = e.currentTarget;
-          if (v.duration && Number.isFinite(v.duration) && v.duration < 86400) {
+          if (
+            v.duration &&
+            Number.isFinite(v.duration) &&
+            v.duration < 86400 &&
+            Math.abs(v.duration - rawDurationRef.current) > 0.25
+          ) {
+            rawDurationRef.current = v.duration;
             setRawVideoDuration(v.duration);
           }
           if (v.buffered.length > 0) {
-            setBufferedEnd(v.buffered.end(v.buffered.length - 1));
+            bufferedEndRef.current = v.buffered.end(v.buffered.length - 1);
           }
           if (v.seeking || isSeekingRef.current) {
             return;
           }
           if (pendingSeekTargetRef.current !== null && v.currentTime >= 0.1) {
             pendingSeekTargetRef.current = null;
+            pendingSeekTimeRef.current = null;
             setPendingSeekTime(null);
           }
 
-          setRawVideoTime(v.currentTime);
+          rawTimeRef.current = v.currentTime;
           const effectiveNow = isUsingTranscodeEngine
             ? transcodeOffset + v.currentTime
             : v.currentTime;
@@ -2609,6 +2781,8 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
           if (!v.paused) {
             pausedAtPositionRef.current = effectiveNow;
           }
+          syncTimelineDom();
+          updateActiveSkipForTime(effectiveNow);
           persistProgressNow(effectiveNow, effectiveDur, false);
         }}
         onEnded={() => {
@@ -2649,7 +2823,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
               ? latestPositionRef.current
               : pausedAtPositionRef.current > 3
                 ? pausedAtPositionRef.current
-                : currentTime,
+                : getCurrentEffectiveTime(),
           );
 
           if (resolvedVideoUrl.includes('/api/stream-proxy')) {
@@ -3170,9 +3344,10 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
             {/* Vega Seekbar Row */}
             <div className="flex items-center justify-center gap-3 px-2 sm:px-8">
               <button
+                ref={currentTimeLabelRef}
                 onClick={() => setShowTimeRemaining(prev => !prev)}
-                className="text-xs font-light tracking-wider text-[#b3b3b3] min-w-[48px] text-right cursor-pointer">
-                {formatTime(currentTime, duration >= 3600)}
+                className="text-xs font-light tracking-wider text-[#b3b3b3] min-w-[48px] text-right cursor-pointer tabular-nums">
+                {formatTime(snapshotEffectiveTime, duration >= 3600)}
               </button>
 
               {/* Interactive Seek Track */}
@@ -3257,7 +3432,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
                     style={{left: hoverLeftPx}}>
                     {(() => {
                       const formatted = formatTime(hoverTime, duration >= 3600);
-                      const diff = Math.round(hoverTime - currentTime);
+                      const diff = Math.round(hoverTime - getCurrentEffectiveTime());
                       if (Math.abs(diff) < 1) return formatted;
                       const sign = diff > 0 ? '+' : '-';
                       return `${formatted} (${sign}${formatTime(Math.abs(diff))})`;
@@ -3269,11 +3444,13 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
                 <div className="relative w-full h-[3px] group-hover:h-[5px] bg-white/30 rounded-full overflow-hidden transition-all">
                   {/* Buffered Bar */}
                   <div
+                    ref={bufferedBarRef}
                     className="absolute inset-y-0 left-0 bg-[#dedede]/70"
                     style={{width: `${bufferedPercent}%`}}
                   />
                   {/* Active Fill Bar */}
                   <div
+                    ref={progressBarRef}
                     className="absolute inset-y-0 left-0"
                     style={{
                       width: `${progressPercent}%`,
@@ -3302,6 +3479,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
 
                 {/* Seek Thumb Handle */}
                 <div
+                  ref={seekThumbRef}
                   className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-3.5 h-3.5 rounded-full shadow-md pointer-events-none transition-transform group-hover:scale-125"
                   style={{
                     left: `${progressPercent}%`,
@@ -3311,11 +3489,12 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
               </div>
 
               <button
+                ref={remainingTimeLabelRef}
                 onClick={() => setShowTimeRemaining(prev => !prev)}
-                className="text-xs font-light tracking-wider text-[#b3b3b3] min-w-[54px] text-left cursor-pointer">
+                className="text-xs font-light tracking-wider text-[#b3b3b3] min-w-[54px] text-left cursor-pointer tabular-nums">
                 {duration > 0
                   ? showTimeRemaining
-                    ? `-${formatTime(Math.max(0, duration - currentTime), duration >= 3600)}`
+                    ? `-${formatTime(Math.max(0, duration - snapshotEffectiveTime), duration >= 3600)}`
                     : formatTime(duration, duration >= 3600)
                   : '--:--'}
               </button>

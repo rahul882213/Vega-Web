@@ -138,7 +138,6 @@ export function probeBrowserCodecSupport(
 
 export interface OptimizedHlsOptions {
   startPosition?: number;
-  isShortForm?: boolean;
   autoStartLoad?: boolean;
   xhrSetup?: (xhr: XMLHttpRequest, url: string) => void;
 }
@@ -148,7 +147,6 @@ export function createOptimizedHlsConfig(
 ): Partial<HlsConfig> {
   const {
     startPosition = -1,
-    isShortForm = false,
     autoStartLoad = true,
     xhrSetup,
   } = options;
@@ -158,9 +156,9 @@ export function createOptimizedHlsConfig(
     autoStartLoad,
     startPosition,
     lowLatencyMode: false,
-    backBufferLength: isShortForm ? 12 : 30,
-    maxBufferLength: isShortForm ? 16 : 30,
-    maxMaxBufferLength: isShortForm ? 32 : 60,
+    backBufferLength: 30,
+    maxBufferLength: 30,
+    maxMaxBufferLength: 60,
     maxBufferSize: 60 * 1000 * 1000,
     maxBufferHole: 0.5,
     highBufferWatchdogPeriod: 2,

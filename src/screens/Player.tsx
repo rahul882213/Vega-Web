@@ -1629,7 +1629,6 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
       video.removeAttribute('src');
       const baseHlsCfg = createOptimizedHlsConfig({
         startPosition: resumeTargetPos > 5 ? resumeTargetPos : -1,
-        isShortForm: false,
         xhrSetup: (xhr, reqUrl) => {
           if (
             !useRawUrlFallbackRef.current &&

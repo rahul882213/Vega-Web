@@ -1,7 +1,7 @@
 import React, {createContext, useContext, useState, useCallback} from 'react';
 import type {EpisodeLink, SkipInterval} from './lib/providers/types';
 
-export type TabKey = 'Home' | 'Shorts' | 'Search' | 'Library' | 'Downloads' | 'Settings';
+export type TabKey = 'Home' | 'Search' | 'Library' | 'Downloads' | 'Settings';
 
 export interface InfoRouteParams {
   link: string;
@@ -77,7 +77,6 @@ export const NavigationProvider: React.FC<{children: React.ReactNode}> = ({
       const tab = new URLSearchParams(window.location.search).get('tab');
       if (
         tab === 'Home' ||
-        tab === 'Shorts' ||
         tab === 'Search' ||
         tab === 'Library' ||
         tab === 'Downloads' ||

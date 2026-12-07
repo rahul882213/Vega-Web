@@ -1036,6 +1036,7 @@ async function startServer() {
         repoName = 'Vega-Web',
         commitMessage,
         remoteBackendUrl,
+        deletePaths,
       } = req.body || {};
 
       const cleanToken = String(
@@ -1340,11 +1341,24 @@ async function startServer() {
         f.path.startsWith('.github/workflows/'),
       );
 
+      const validatedDeletePaths: string[] = Array.isArray(deletePaths)
+        ? deletePaths
+            .map(p => String(p || '').trim())
+            .filter(
+              p =>
+                p.length > 0 &&
+                !p.startsWith('/') &&
+                !p.includes('..') &&
+                existingBlobShaByPath.has(p) &&
+                !fs.existsSync(path.join(__dirname, p)),
+            )
+        : [];
+
       let finalCommitSha = latestCommitSha;
       let commitUrl = `https://github.com/${targetOwner}/${sanitizedRepo}/commit/${latestCommitSha}`;
       let noNewMainChanges = false;
 
-      if (filesToCommit.length === 0) {
+      if (filesToCommit.length === 0 && validatedDeletePaths.length === 0) {
         noNewMainChanges = true;
       } else {
         const blobResults = await mapWithConcurrency(
@@ -1383,12 +1397,25 @@ async function startServer() {
           return;
         }
 
-        const treeItems = blobResults.map(r => ({
-          path: r.file.path,
-          mode: '100644' as const,
-          type: 'blob' as const,
-          sha: String(r.blobRes.data!.sha),
-        }));
+        const treeItems: Array<{
+          path: string;
+          mode: '100644';
+          type: 'blob';
+          sha: string | null;
+        }> = [
+          ...blobResults.map(r => ({
+            path: r.file.path,
+            mode: '100644' as const,
+            type: 'blob' as const,
+            sha: String(r.blobRes.data!.sha),
+          })),
+          ...validatedDeletePaths.map(delPath => ({
+            path: delPath,
+            mode: '100644' as const,
+            type: 'blob' as const,
+            sha: null,
+          })),
+        ];
 
         // 5. Create Git tree anchored to verified baseTreeSha
         const treeRes = await githubApiRequest<{sha?: string}>(

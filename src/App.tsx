@@ -7,7 +7,6 @@ import {ProviderDrawer} from './components/ProviderDrawer';
 import {GlobalAppDialogHost} from './components/AppDialog';
 import {WebViewModal} from './components/WebViewModal';
 import {Home} from './screens/Home';
-import {Shorts} from './screens/Shorts';
 import {Search} from './screens/Search';
 import {Library} from './screens/Library';
 import {Downloads} from './screens/Downloads';
@@ -137,8 +136,6 @@ const VegaShell: React.FC = () => {
     switch (activeTab) {
       case 'Home':
         return <Home />;
-      case 'Shorts':
-        return <Shorts />;
       case 'Search':
         return <Search />;
       case 'Library':

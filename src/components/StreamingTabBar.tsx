@@ -1,5 +1,5 @@
 import React from 'react';
-import {Home, Clapperboard, Search, Bookmark, Download, Settings} from 'lucide-react';
+import {Home, Search, Bookmark, Download, Settings} from 'lucide-react';
 import {useM3Colors} from '../theme/M3PaletteContext';
 import {useVegaNavigation, TabKey} from '../NavigationContext';
 import useNavigationPreferencesStore from '../lib/zustand/navigationPreferencesStore';
@@ -17,7 +17,6 @@ interface TabItem {
 
 const ALL_TABS: TabItem[] = [
   {key: 'Home', label: 'Home', icon: Home},
-  {key: 'Shorts', label: 'Shorts', icon: Clapperboard},
   {key: 'Search', label: 'Search', icon: Search},
   {key: 'Library', label: 'Library', icon: Bookmark},
   {key: 'Downloads', label: 'Downloads', icon: Download},

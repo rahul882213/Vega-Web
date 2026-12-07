@@ -109,11 +109,15 @@ export function probeBrowserCodecSupport(
 
   const isWebm = fmt.includes('webm');
   const isMatroska = fmt.includes('matroska') && !isWebm;
+  const browserCanTryMatroska =
+    canPlayCodecMime('video/x-matroska') || canPlayCodecMime('video/webm');
   const requiresContainerRemux =
     isMatroska &&
     !(
-      (vCodec === 'vp8' || vCodec === 'vp9' || vCodec === 'av1') &&
-      canPlayCodecMime('video/webm')
+      browserCanTryMatroska &&
+      (vCodec === '' ||
+        /^(h264|avc|avc1|vp8|vp9|vp09|av1|av01)$/.test(vCodec) ||
+        (hevcSupported && /^(hevc|h265|hev1|hvc1)$/.test(vCodec)))
     );
 
   let recommendedMode: 'direct' | 'hw' | 'sw' = 'direct';

@@ -27,12 +27,18 @@ import {
   isStaticOrGitHubPagesHost,
   settingsStorage,
 } from '../lib/storage';
-import {useBackendStatusStore} from '../lib/zustand/backendStatusStore';
+import {ensureBackendAwakeForFeature} from '../lib/services/backendWakeup';
 import {
   attachVideoFrameMonitor,
   createOptimizedHlsConfig,
   FrameMonitorHandle,
 } from '../lib/video/playbackPerf';
+import {
+  buildProxyStreamUrl,
+  chooseInitialTransport,
+  inspectStreamSource,
+  selectPlaybackEngine,
+} from '../lib/video/streamEngine';
 
 export interface ShortFeedItem {
   id: string;
@@ -44,21 +50,14 @@ export interface ShortFeedItem {
   directStream?: Stream;
 }
 
-function buildStreamProxyUrl(
-  rawUrl: string,
-  proxyBase: string,
-  headers?: Record<string, string>,
-): string {
-  const trimmed = (rawUrl || '').trim();
-  if (!trimmed) return '';
-  if (trimmed.startsWith('blob:') || trimmed.startsWith('/api/')) {
-    return trimmed;
+function encodeHeadersBase64(headers?: Record<string, string>): string {
+  if (!headers || Object.keys(headers).length === 0) return '';
+  const json = JSON.stringify(headers);
+  try {
+    return window.btoa(unescape(encodeURIComponent(json)));
+  } catch {
+    return window.btoa(json);
   }
-  const params = new URLSearchParams({url: trimmed});
-  if (headers && Object.keys(headers).length > 0) {
-    params.set('headers', JSON.stringify(headers));
-  }
-  return `${proxyBase}/api/stream-proxy?${params.toString()}`;
 }
 
 function pickPlayableStream(streams: Stream[]): Stream | null {
@@ -153,7 +152,9 @@ interface ShortVideoCardProps {
   isMuted: boolean;
   isLooping: boolean;
   playbackSpeed: number;
-  streamProxyBase: string;
+  isRemoteHost: boolean;
+  remoteBackendBase: string;
+  netlifyFallbackBase: string;
   screenVisible: boolean;
   registerVideoRef: (index: number, video: HTMLVideoElement | null) => void;
   onForceMute: () => void;
@@ -176,7 +177,9 @@ const ShortVideoCard: React.FC<ShortVideoCardProps> = React.memo(
     isMuted,
     isLooping,
     playbackSpeed,
-    streamProxyBase,
+    isRemoteHost,
+    remoteBackendBase,
+    netlifyFallbackBase,
     screenVisible,
     registerVideoRef,
     onForceMute,
@@ -195,11 +198,55 @@ const ShortVideoCard: React.FC<ShortVideoCardProps> = React.memo(
     const dashRef = useRef<dashjs.MediaPlayerClass | null>(null);
     const frameMonitorRef = useRef<FrameMonitorHandle | null>(null);
     const hlsLoadedSourceRef = useRef<boolean>(false);
+    const triedStagesRef = useRef<Set<string>>(new Set());
+
+    const rawUrl = resolvedStream?.link?.trim() || '';
+    const encodedHeaders = useMemo(
+      () => encodeHeadersBase64(resolvedStream?.headers),
+      [resolvedStream?.headers],
+    );
+    const inspection = useMemo(
+      () =>
+        inspectStreamSource({
+          url: rawUrl,
+          type: resolvedStream?.type,
+          headers: resolvedStream?.headers,
+        }),
+      [rawUrl, resolvedStream?.type, resolvedStream?.headers],
+    );
+
+    const hasStaticProxy = Boolean(netlifyFallbackBase || remoteBackendBase);
+    const initialTransport = chooseInitialTransport({
+      inspection,
+      hasProxyAvailable: !isRemoteHost || hasStaticProxy,
+    });
 
     const [userPaused, setUserPaused] = useState(false);
     const [isBuffering, setIsBuffering] = useState(false);
     const [videoError, setVideoError] = useState<string | null>(null);
-    const [useRawFallback, setUseRawFallback] = useState(false);
+    // Direct-First: play original resolved stream directly unless custom headers require proxy
+    const [useProxyTransport, setUseProxyTransport] = useState<boolean>(
+      initialTransport === 'proxy',
+    );
+    const [activeProxyBase, setActiveProxyBase] = useState<string>(() =>
+      isRemoteHost ? netlifyFallbackBase || remoteBackendBase || '' : '',
+    );
+
+    // Reset transport cleanly when stream URL changes
+    useEffect(() => {
+      triedStagesRef.current = new Set();
+      setVideoError(null);
+      setUseProxyTransport(initialTransport === 'proxy');
+      setActiveProxyBase(
+        isRemoteHost ? netlifyFallbackBase || remoteBackendBase || '' : '',
+      );
+    }, [
+      rawUrl,
+      initialTransport,
+      isRemoteHost,
+      netlifyFallbackBase,
+      remoteBackendBase,
+    ]);
 
     const isActiveRef = useRef(isActive);
     isActiveRef.current = isActive;
@@ -207,26 +254,95 @@ const ShortVideoCard: React.FC<ShortVideoCardProps> = React.memo(
     userPausedRef.current = userPaused;
     const screenVisibleRef = useRef(screenVisible);
     screenVisibleRef.current = screenVisible;
+    const useProxyRef = useRef(useProxyTransport);
+    useProxyRef.current = useProxyTransport;
+    const activeProxyBaseRef = useRef(activeProxyBase);
+    activeProxyBaseRef.current = activeProxyBase;
 
-    const rawUrl = resolvedStream?.link?.trim() || '';
-    const streamTypeLower = (resolvedStream?.type || '').toLowerCase();
-    const isHls =
-      streamTypeLower === 'm3u8' || rawUrl.toLowerCase().includes('.m3u8');
-    const isDash =
-      streamTypeLower === 'mpd' ||
-      streamTypeLower === 'dash' ||
-      rawUrl.toLowerCase().includes('.mpd');
+    const engineKind = useMemo(
+      () =>
+        selectPlaybackEngine({
+          isHls: inspection.isHls,
+          isDash: inspection.isDash,
+          useProxyTransport,
+          nativeHlsSupported: inspection.nativeHlsSupported,
+          hlsJsSupported: inspection.hlsJsSupported,
+        }),
+      [
+        inspection.isHls,
+        inspection.isDash,
+        inspection.nativeHlsSupported,
+        inspection.hlsJsSupported,
+        useProxyTransport,
+      ],
+    );
 
     const effectivePlaybackUrl = useMemo(() => {
       if (!rawUrl) return '';
-      if (rawUrl.startsWith('blob:') || rawUrl.startsWith('/api/')) {
+      if (inspection.isLocalBlob || inspection.isRelativeApi) {
         return rawUrl;
       }
-      if (useRawFallback) {
+      if (!useProxyTransport) {
         return rawUrl;
       }
-      return buildStreamProxyUrl(rawUrl, streamProxyBase, resolvedStream?.headers);
-    }, [rawUrl, useRawFallback, streamProxyBase, resolvedStream?.headers]);
+      return buildProxyStreamUrl(rawUrl, activeProxyBase, encodedHeaders);
+    }, [
+      rawUrl,
+      inspection.isLocalBlob,
+      inspection.isRelativeApi,
+      useProxyTransport,
+      activeProxyBase,
+      encodedHeaders,
+    ]);
+
+    const escalateShortTransport = useCallback((): boolean => {
+      const tried = triedStagesRef.current;
+      if (!rawUrl || !inspection.isHttpUrl) return false;
+
+      if (!useProxyRef.current && !tried.has('proxy')) {
+        tried.add('proxy');
+        if (isRemoteHost) {
+          if (remoteBackendBase) {
+            void ensureBackendAwakeForFeature(10000).then(ok => {
+              if (ok) {
+                setActiveProxyBase(remoteBackendBase);
+                setUseProxyTransport(true);
+              } else if (netlifyFallbackBase) {
+                setActiveProxyBase(netlifyFallbackBase);
+                setUseProxyTransport(true);
+              } else {
+                setIsBuffering(false);
+                setVideoError('Direct playback failed and remote proxy is unavailable.');
+              }
+            });
+            return true;
+          }
+          if (netlifyFallbackBase) {
+            setActiveProxyBase(netlifyFallbackBase);
+            setUseProxyTransport(true);
+            return true;
+          }
+          return false;
+        }
+        setActiveProxyBase('');
+        setUseProxyTransport(true);
+        return true;
+      }
+
+      if (useProxyRef.current && !tried.has('direct')) {
+        tried.add('direct');
+        setUseProxyTransport(false);
+        return true;
+      }
+
+      return false;
+    }, [
+      rawUrl,
+      inspection.isHttpUrl,
+      isRemoteHost,
+      remoteBackendBase,
+      netlifyFallbackBase,
+    ]);
 
     const attachVideoRef = useCallback(
       (node: HTMLVideoElement | null) => {
@@ -265,7 +381,7 @@ const ShortVideoCard: React.FC<ShortVideoCardProps> = React.memo(
       }
     }, [isMuted, isLooping, playbackSpeed, isMountedInWindow]);
 
-    // Attach media pipeline ONLY when inside active +/- 1 window
+    // Attach exactly ONE media engine ONLY when inside active +/- 1 window
     useEffect(() => {
       const video = videoElRef.current;
       if (!isMountedInWindow || !video || !effectivePlaybackUrl) {
@@ -286,6 +402,17 @@ const ShortVideoCard: React.FC<ShortVideoCardProps> = React.memo(
           dashRef.current.reset();
         } catch {}
         dashRef.current = null;
+      }
+
+      if (typeof window !== 'undefined') {
+        const w = window as any;
+        w.__vegaShortsDebug = w.__vegaShortsDebug || {};
+        w.__vegaShortsDebug[index] = {
+          engine: engineKind,
+          transport: useProxyTransport ? 'proxy' : 'direct',
+          resolvedUrl: effectivePlaybackUrl,
+          rawUrl,
+        };
       }
 
       const tryPlayIfActive = () => {
@@ -318,68 +445,70 @@ const ShortVideoCard: React.FC<ShortVideoCardProps> = React.memo(
         }
       };
 
-      if (isHls) {
-        if (Hls.isSupported()) {
-          const hls = new Hls(
-            createOptimizedHlsConfig({
-              isShortForm: true,
-              autoStartLoad: isActiveRef.current,
-              xhrSetup: (xhr, reqUrl) => {
-                if (
-                  !useRawFallback &&
-                  reqUrl &&
-                  /^https?:\/\//i.test(reqUrl) &&
-                  !reqUrl.includes('/api/stream-proxy')
-                ) {
-                  const proxied = buildStreamProxyUrl(
-                    reqUrl,
-                    streamProxyBase,
-                    resolvedStream?.headers,
-                  );
-                  if (proxied) {
-                    xhr.open('GET', proxied, true);
-                  }
-                }
-              },
-            }),
-          );
-          hlsRef.current = hls;
-          hls.on(Hls.Events.MANIFEST_PARSED, () => {
-            hlsLoadedSourceRef.current = true;
+      if (engineKind === 'hlsjs') {
+        const baseShortHlsCfg = createOptimizedHlsConfig({
+          isShortForm: true,
+          autoStartLoad: isActiveRef.current,
+          xhrSetup: (xhr, reqUrl) => {
+            if (
+              useProxyRef.current &&
+              reqUrl &&
+              /^https?:\/\//i.test(reqUrl) &&
+              !reqUrl.includes('/api/stream-proxy')
+            ) {
+              const proxied = buildProxyStreamUrl(
+                reqUrl,
+                activeProxyBaseRef.current,
+                encodedHeaders,
+              );
+              if (proxied) {
+                xhr.open('GET', proxied, true);
+              }
+            }
+          },
+        });
+        const hls = new Hls({
+          ...baseShortHlsCfg,
+          ...(!useProxyTransport
+            ? {
+                manifestLoadingMaxRetry: 0,
+                levelLoadingMaxRetry: 1,
+                manifestLoadingRetryDelay: 250,
+              }
+            : {}),
+        });
+        hlsRef.current = hls;
+        hls.on(Hls.Events.MANIFEST_PARSED, () => {
+          hlsLoadedSourceRef.current = true;
+          setIsBuffering(false);
+          if (isActiveRef.current) {
+            try {
+              hls.startLoad(-1);
+            } catch {}
+            tryPlayIfActive();
+          }
+        });
+        hls.on(Hls.Events.FRAG_BUFFERED, () => {
+          if (isActiveRef.current && video.paused && !userPausedRef.current) {
             setIsBuffering(false);
-            if (isActiveRef.current) {
-              try {
-                hls.startLoad(-1);
-              } catch {}
-              tryPlayIfActive();
-            }
-          });
-          hls.on(Hls.Events.FRAG_BUFFERED, () => {
-            if (isActiveRef.current && video.paused && !userPausedRef.current) {
-              setIsBuffering(false);
-              tryPlayIfActive();
-            }
-          });
-          hls.on(Hls.Events.ERROR, (_ev, data) => {
-            if (!data.fatal) return;
-            if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-              hls.recoverMediaError();
-              return;
-            }
-            if (!useRawFallback && rawUrl.startsWith('http')) {
-              setUseRawFallback(true);
-              return;
-            }
-            setIsBuffering(false);
-            setVideoError('HLS stream unavailable for this clip.');
-          });
-          hls.loadSource(effectivePlaybackUrl);
-          hls.attachMedia(video);
-        } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-          video.src = effectivePlaybackUrl;
-          tryPlayIfActive();
-        }
-      } else if (isDash) {
+            tryPlayIfActive();
+          }
+        });
+        hls.on(Hls.Events.ERROR, (_ev, data) => {
+          if (!data.fatal) return;
+          if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+            hls.recoverMediaError();
+            return;
+          }
+          if (escalateShortTransport()) {
+            return;
+          }
+          setIsBuffering(false);
+          setVideoError('HLS stream unavailable for this clip.');
+        });
+        hls.loadSource(effectivePlaybackUrl);
+        hls.attachMedia(video);
+      } else if (engineKind === 'dashjs') {
         const player = dashjs.MediaPlayer().create();
         dashRef.current = player;
         player.updateSettings({
@@ -391,7 +520,7 @@ const ShortVideoCard: React.FC<ShortVideoCardProps> = React.memo(
             },
           },
         });
-        if (!useRawFallback) {
+        if (useProxyTransport) {
           player.extend(
             'RequestModifier',
             () => ({
@@ -402,10 +531,10 @@ const ShortVideoCard: React.FC<ShortVideoCardProps> = React.memo(
                   /^https?:\/\//i.test(url) &&
                   !url.includes('/api/stream-proxy')
                 ) {
-                  return buildStreamProxyUrl(
+                  return buildProxyStreamUrl(
                     url,
-                    streamProxyBase,
-                    resolvedStream?.headers,
+                    activeProxyBaseRef.current,
+                    encodedHeaders,
                   );
                 }
                 return url;
@@ -419,8 +548,7 @@ const ShortVideoCard: React.FC<ShortVideoCardProps> = React.memo(
           tryPlayIfActive();
         });
         player.on(dashjs.MediaPlayer.events.ERROR, () => {
-          if (!useRawFallback && rawUrl.startsWith('http')) {
-            setUseRawFallback(true);
+          if (escalateShortTransport()) {
             return;
           }
           setIsBuffering(false);
@@ -428,6 +556,7 @@ const ShortVideoCard: React.FC<ShortVideoCardProps> = React.memo(
         });
         player.initialize(video, effectivePlaybackUrl, isActiveRef.current);
       } else {
+        // Native HLS (Safari/iOS) or Native HTML5 (<video> MP4 / WebM / playable MKV)
         video.src = effectivePlaybackUrl;
         video.preload = isActiveRef.current ? 'auto' : 'metadata';
         if (isActiveRef.current) {
@@ -453,14 +582,13 @@ const ShortVideoCard: React.FC<ShortVideoCardProps> = React.memo(
     }, [
       isMountedInWindow,
       effectivePlaybackUrl,
-      isHls,
-      isDash,
+      engineKind,
       index,
       activeIndexRef,
-      streamProxyBase,
-      resolvedStream?.headers,
-      useRawFallback,
+      encodedHeaders,
+      useProxyTransport,
       rawUrl,
+      escalateShortTransport,
       onForceMute,
     ]);
 
@@ -472,6 +600,11 @@ const ShortVideoCard: React.FC<ShortVideoCardProps> = React.memo(
       if (!isActive || !screenVisible) {
         if (!video.paused) {
           video.pause();
+        }
+        if (dashRef.current) {
+          try {
+            dashRef.current.pause();
+          } catch {}
         }
         if (hlsRef.current && hlsLoadedSourceRef.current) {
           try {
@@ -558,7 +691,7 @@ const ShortVideoCard: React.FC<ShortVideoCardProps> = React.memo(
       <section
         data-short-index={index}
         data-short-id={item.id}
-        className="relative w-full h-full snap-start snap-always flex items-center justify-center bg-black overflow-hidden select-none">
+        className="relative w-full h-full shrink-0 snap-start snap-always flex items-center justify-center bg-black overflow-hidden select-none">
         {/* Background poster placeholder when unloaded or loading */}
         {item.poster && (
           <img
@@ -596,8 +729,7 @@ const ShortVideoCard: React.FC<ShortVideoCardProps> = React.memo(
               onCanPlay={() => setIsBuffering(false)}
               onPlaying={() => setIsBuffering(false)}
               onError={() => {
-                if (!useRawFallback && rawUrl.startsWith('http')) {
-                  setUseRawFallback(true);
+                if (escalateShortTransport()) {
                   return;
                 }
                 setIsBuffering(false);
@@ -656,8 +788,9 @@ const ShortVideoCard: React.FC<ShortVideoCardProps> = React.memo(
               <button
                 type="button"
                 onClick={() => {
+                  triedStagesRef.current = new Set();
                   setVideoError(null);
-                  setUseRawFallback(false);
+                  setUseProxyTransport(initialTransport === 'proxy');
                   onRetryResolve(item);
                 }}
                 className="px-4 py-2 rounded-full bg-white text-black text-xs font-bold flex items-center gap-1.5 cursor-pointer">
@@ -743,17 +876,11 @@ export const Shorts: React.FC = () => {
   const colors = useM3Colors();
   const {navigate, activeTab, currentScreen} = useVegaNavigation();
   const {installedProviders, provider: activeProvider} = useContentStore();
-  const backendStatus = useBackendStatusStore(state => state.status);
 
   const remoteBackendBase = settingsStorage.getRemoteBackendUrl();
   const netlifyFallbackBase = getNetlifyFallbackBaseUrl();
   const isRemoteHost =
     typeof window !== 'undefined' && isStaticOrGitHubPagesHost();
-  const streamProxyBase = isRemoteHost
-    ? remoteBackendBase && backendStatus === 'connected'
-      ? remoteBackendBase
-      : netlifyFallbackBase || remoteBackendBase || ''
-    : '';
 
   const [items, setItems] = useState<ShortFeedItem[]>(() =>
     parseQuerySeedShorts(),
@@ -1079,7 +1206,7 @@ export const Shorts: React.FC = () => {
       if (nextIndex < 0 || nextIndex >= items.length) return;
       programmaticScrollRef.current = {
         target: nextIndex,
-        until: Date.now() + 700,
+        until: Date.now() + 900,
       };
       activeIndexRef.current = nextIndex;
       pauseAllInactiveVideos(nextIndex);
@@ -1088,8 +1215,8 @@ export const Shorts: React.FC = () => {
       const target = container?.querySelector<HTMLElement>(
         `[data-short-index="${nextIndex}"]`,
       );
-      if (target) {
-        target.scrollIntoView({behavior: 'smooth', block: 'start'});
+      if (container && target) {
+        container.scrollTo({top: target.offsetTop, behavior: 'smooth'});
       }
     },
     [items.length, pauseAllInactiveVideos],
@@ -1223,7 +1350,7 @@ export const Shorts: React.FC = () => {
 
   return (
     <div
-      className="relative flex-1 h-screen overflow-hidden flex flex-col bg-black"
+      className="relative w-full h-[100dvh] max-h-[100dvh] overflow-hidden flex flex-col bg-black"
       data-testid="shorts-screen">
       {/* Compact Top Overlay Bar */}
       <div className="pointer-events-none absolute top-0 inset-x-0 z-30 flex items-center justify-between px-4 py-3 bg-gradient-to-b from-black/75 to-transparent">
@@ -1374,7 +1501,7 @@ export const Shorts: React.FC = () => {
       ) : (
         <div
           ref={feedContainerRef}
-          className="flex-1 w-full h-full overflow-y-scroll snap-y snap-mandatory pb-16 sm:pb-0">
+          className="relative flex-1 min-h-0 w-full h-full overflow-y-scroll snap-y snap-mandatory pb-16 sm:pb-0">
           {items.map((item, index) => (
             <ShortVideoCard
               key={item.id}
@@ -1390,7 +1517,9 @@ export const Shorts: React.FC = () => {
               isMuted={isMuted}
               isLooping={isLooping}
               playbackSpeed={playbackSpeed}
-              streamProxyBase={streamProxyBase}
+              isRemoteHost={isRemoteHost}
+              remoteBackendBase={remoteBackendBase}
+              netlifyFallbackBase={netlifyFallbackBase}
               screenVisible={screenIsFocused}
               registerVideoRef={registerVideoRef}
               onForceMute={handleForceMute}

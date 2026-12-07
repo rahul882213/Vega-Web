@@ -88,7 +88,16 @@ export const NavigationProvider: React.FC<{children: React.ReactNode}> = ({
     }
     return 'Home';
   });
-  const [stack, setStack] = useState<StackScreen[]>([{name: 'Tabs'}]);
+  const [stack, setStack] = useState<StackScreen[]>(() => {
+    if (typeof window !== 'undefined') {
+      const injected = (window as unknown as {__vegaInitialScreen?: StackScreen})
+        .__vegaInitialScreen;
+      if (injected && typeof injected.name === 'string') {
+        return [{name: 'Tabs'}, injected];
+      }
+    }
+    return [{name: 'Tabs'}];
+  });
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
 
   const navigate = useCallback((screen: StackScreen) => {

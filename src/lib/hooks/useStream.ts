@@ -186,12 +186,43 @@ export const useStream = ({
         return [];
       }
 
-      if (routeParams?.file) {
+      const inferDirectType = (raw: string): string => {
+        const lower = (raw || '').toLowerCase();
+        if (lower.includes('.m3u8')) return 'm3u8';
+        if (lower.includes('.mpd')) return 'mpd';
+        if (lower.includes('.mkv')) return 'mkv';
+        if (lower.includes('.webm')) return 'webm';
+        return 'mp4';
+      };
+
+      const initialEp =
+        routeParams?.linkList?.[routeParams?.episodeIndex ?? 0] ??
+        routeParams?.linkList?.[0];
+      const isInitialEpisode =
+        !initialEp || initialEp.link === activeEpisode.link;
+
+      if (routeParams?.file && isInitialEpisode) {
         return [
           {
             server: 'Downloaded',
             link: routeParams.file,
-            type: 'mp4',
+            type: inferDirectType(routeParams.file),
+          },
+        ];
+      }
+
+      const isDirectMediaLink =
+        activeEpisode.link.startsWith('blob:') ||
+        /\.(mp4|m4v|mkv|m3u8|mpd|webm)(\?|$)/i.test(activeEpisode.link);
+      if (
+        isDirectMediaLink &&
+        (!effectiveProvider || effectiveProvider === 'direct')
+      ) {
+        return [
+          {
+            server: activeEpisode.title || 'Direct Stream',
+            link: activeEpisode.link,
+            type: inferDirectType(activeEpisode.link),
           },
         ];
       }

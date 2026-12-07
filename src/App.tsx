@@ -32,6 +32,7 @@ import {
 } from './lib/storage/extensionStorage';
 import useContentStore from './lib/zustand/contentStore';
 import {wakeBackendOnStartup} from './lib/services/backendWakeup';
+import {isStaticOrGitHubPagesHost} from './lib/storage';
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -51,7 +52,9 @@ const VegaShell: React.FC = () => {
   const {setInstalledProviders, setAvailableProviders} = useContentStore();
 
   useEffect(() => {
-    void wakeBackendOnStartup();
+    if (!isStaticOrGitHubPagesHost()) {
+      void wakeBackendOnStartup();
+    }
 
     const initializeExtensions = async () => {
       try {

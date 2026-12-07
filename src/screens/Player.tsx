@@ -44,7 +44,6 @@ import {
   settingsStorage,
   cacheStorage,
   isStaticOrGitHubPagesHost,
-  isNetlifyHost,
   getNetlifyFallbackBaseUrl,
   PLAYBACK_SPEEDS,
   PLAYER_RESIZE_MODES,
@@ -71,6 +70,19 @@ import {
   probeBrowserCodecSupport,
   type FrameMonitorHandle,
 } from '../lib/video/playbackPerf';
+import {
+  buildProxyStreamUrl,
+  buildTranscodeStreamUrl,
+  chooseInitialTransport,
+  clampSeekTargetToRange,
+  getBufferedAheadSec,
+  getSeekableTimelineRange,
+  inspectStreamSource,
+  isSuspiciousTranscodeReset,
+  isTimeInBufferedRanges,
+  selectPlaybackEngine,
+  type PlaybackEngineKind,
+} from '../lib/video/streamEngine';
 
 interface AudioTrackItem {
   id: number;
@@ -244,13 +256,14 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
   const delayNodeRef = useRef<DelayNode | null>(null);
   const mediaSourceConnectedRef = useRef<boolean>(false);
 
-  // Canonical playback & seek synchronization refs (Vega Android parity)
+  // Canonical playback & seek synchronization refs
   const latestPositionRef = useRef<number>(0);
   const latestDurationRef = useRef<number>(0);
   const pausedAtPositionRef = useRef<number>(0);
   const desiredPlayingRef = useRef<boolean>(true);
   const isSeekingRef = useRef<boolean>(false);
   const pendingSeekTargetRef = useRef<number | null>(null);
+  const seekSeqRef = useRef<number>(0);
   const lastRequestedDirectSeekRef = useRef<number>(0);
   const hasProbedStreamRef = useRef<boolean>(false);
   const transcodeSeekNonceRef = useRef<number>(0);
@@ -259,6 +272,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
   const stallRecoveryKeyRef = useRef<string>('');
   const seekScrubDraggingRef = useRef<boolean>(false);
   const seekScrubCommittedRef = useRef<boolean>(false);
+  const activeEngineKindRef = useRef<PlaybackEngineKind>('native-html5');
 
   const rawTimeRef = useRef<number>(0);
   const bufferedEndRef = useRef<number>(0);
@@ -267,6 +281,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
   const transcodeOffsetRef = useRef<number>(0);
   const showTimeRemainingRef = useRef<boolean>(false);
   const isUsingTranscodeEngineRef = useRef<boolean>(false);
+  const isLiveStreamRef = useRef<boolean>(false);
 
   const progressBarRef = useRef<HTMLDivElement>(null);
   const bufferedBarRef = useRef<HTMLDivElement>(null);
@@ -277,6 +292,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [isBuffering, setIsBuffering] = useState(false);
+  const [isLiveStream, setIsLiveStream] = useState(false);
   const [rawVideoDuration, setRawVideoDuration] = useState(0);
   const [probedDuration, setProbedDuration] = useState(0);
   const [transcodeRequestStart, setTranscodeRequestStart] = useState(0);
@@ -298,9 +314,6 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
   const [playbackError, setPlaybackError] = useState<string | null>(null);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
-  const activeProviderValue = routeParams.providerValue || provider.value || '';
-  const isBollyFlixProvider =
-    activeProviderValue.trim().toLowerCase() === 'bollyflix';
   const backendStatus = useBackendStatusStore(state => state.status);
   const remoteBackendBase = settingsStorage.getRemoteBackendUrl();
   const netlifyFallbackBase = getNetlifyFallbackBaseUrl();
@@ -311,14 +324,19 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     null,
   );
   const [probeAvailable, setProbeAvailable] = useState<boolean | null>(null);
-  const [isProbePending, setIsProbePending] = useState<boolean>(false);
   const [apiBaseUrl, setApiBaseUrl] = useState<string>(() =>
     isRemoteTranscodeHost ? remoteBackendBase : '',
   );
-  const [useRemoteProxyFallback, setUseRemoteProxyFallback] = useState(
-    () => isRemoteTranscodeHost && (!netlifyFallbackBase || isBollyFlixProvider),
+  const apiBaseUrlRef = useRef<string>(apiBaseUrl);
+  apiBaseUrlRef.current = apiBaseUrl;
+  // Frozen transport bases per playback attempt so background health/probe updates NEVER interrupt active playback
+  const [activeProxyBase, setActiveProxyBase] = useState<string>(() =>
+    isRemoteTranscodeHost ? netlifyFallbackBase || remoteBackendBase || '' : '',
   );
-  const [useRawUrlFallback, setUseRawUrlFallback] = useState(false);
+  const [activeTranscodeBase, setActiveTranscodeBase] = useState<string>(() =>
+    isRemoteTranscodeHost ? remoteBackendBase : '',
+  );
+  const [useRawUrlFallback, setUseRawUrlFallback] = useState(true);
   const triedDecoderStagesRef = useRef<Set<string>>(new Set());
   const lastProxyErrorUrlRef = useRef<string>('');
   const lastProxyDiagnosticRef = useRef<string>('');
@@ -440,33 +458,26 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     }
   }, [effectiveStreamHeaders]);
 
-  const isHlsStream = useMemo(() => {
-    const rawLink = selectedStream?.link?.toLowerCase() || '';
-    return (
-      selectedStream?.type?.toLowerCase() === 'm3u8' ||
-      rawLink.includes('.m3u8')
-    );
-  }, [selectedStream]);
+  const streamInspection = useMemo(
+    () =>
+      inspectStreamSource({
+        url: selectedStream?.link,
+        type: selectedStream?.type,
+        headers: effectiveStreamHeaders,
+      }),
+    [selectedStream?.link, selectedStream?.type, effectiveStreamHeaders],
+  );
 
-  const isDashStream = useMemo(() => {
-    const rawLink = selectedStream?.link?.toLowerCase() || '';
-    const typeLower = selectedStream?.type?.toLowerCase() || '';
-    return (
-      typeLower === 'mpd' || typeLower === 'dash' || rawLink.includes('.mpd')
-    );
-  }, [selectedStream]);
-
-  const isLocalBlob = useMemo(() => {
-    return Boolean(selectedStream?.link?.startsWith('blob:'));
-  }, [selectedStream?.link]);
+  const isHlsStream = streamInspection.isHls;
+  const isDashStream = streamInspection.isDash;
+  const isLocalBlob = streamInspection.isLocalBlob;
 
   const isUsingTranscodeEngine = useMemo(() => {
     if (
       isLocalBlob ||
       isHlsStream ||
       isDashStream ||
-      !selectedStream?.link ||
-      transcodeAvailable !== true
+      !selectedStream?.link
     ) {
       return false;
     }
@@ -477,12 +488,31 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     isDashStream,
     selectedStream?.link,
     decoderMode,
-    transcodeAvailable,
   ]);
   isUsingTranscodeEngineRef.current = isUsingTranscodeEngine;
   transcodeOffsetRef.current = transcodeOffset;
   pendingSeekTimeRef.current = pendingSeekTime;
   showTimeRemainingRef.current = showTimeRemaining;
+  isLiveStreamRef.current = isLiveStream;
+
+  const activeEngineKind = useMemo<PlaybackEngineKind>(
+    () =>
+      selectPlaybackEngine({
+        isHls: isHlsStream,
+        isDash: isDashStream,
+        useProxyTransport: !useRawUrlFallback,
+        nativeHlsSupported: streamInspection.nativeHlsSupported,
+        hlsJsSupported: streamInspection.hlsJsSupported,
+      }),
+    [
+      isHlsStream,
+      isDashStream,
+      useRawUrlFallback,
+      streamInspection.nativeHlsSupported,
+      streamInspection.hlsJsSupported,
+    ],
+  );
+  activeEngineKindRef.current = activeEngineKind;
 
   const getCurrentEffectiveTime = useCallback(() => {
     if (pendingSeekTimeRef.current !== null) {
@@ -494,7 +524,8 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
   }, []);
 
   const duration = useMemo(() => {
-    if (probedDuration > 0) return probedDuration;
+    if (isLiveStream) return 0;
+    if (probedDuration > 0 && isUsingTranscodeEngine) return probedDuration;
     if (
       Number.isFinite(rawVideoDuration) &&
       rawVideoDuration > 0 &&
@@ -504,24 +535,51 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
         ? Math.max(probedDuration, transcodeOffset + rawVideoDuration)
         : rawVideoDuration;
     }
+    if (probedDuration > 0) return probedDuration;
     return 0;
-  }, [probedDuration, rawVideoDuration, isUsingTranscodeEngine, transcodeOffset]);
+  }, [
+    isLiveStream,
+    probedDuration,
+    rawVideoDuration,
+    isUsingTranscodeEngine,
+    transcodeOffset,
+  ]);
 
   useEffect(() => {
     latestDurationRef.current = duration;
   }, [duration]);
 
   const syncTimelineDom = useCallback(() => {
-    const dur = latestDurationRef.current;
+    const video = videoRef.current;
+    const range = getSeekableTimelineRange(video, {
+      probedDuration: latestDurationRef.current,
+      hls: hlsRef.current,
+      dash: dashRef.current,
+      isTranscode: isUsingTranscodeEngineRef.current,
+    });
     const pos = getCurrentEffectiveTime();
     const rawBuf = bufferedEndRef.current;
     const effBuf = isUsingTranscodeEngineRef.current
       ? transcodeOffsetRef.current + rawBuf
       : rawBuf;
-    const progressPct =
-      dur > 0 ? Math.min(100, Math.max(0, (pos / dur) * 100)) : 0;
-    const bufferedPct =
-      dur > 0 ? Math.min(100, Math.max(0, (effBuf / dur) * 100)) : 0;
+
+    let progressPct = 0;
+    let bufferedPct = 0;
+    const dur = range.isLive ? range.duration : latestDurationRef.current || range.duration;
+
+    if (range.isLive && range.duration > 0) {
+      progressPct = Math.min(
+        100,
+        Math.max(0, ((pos - range.start) / range.duration) * 100),
+      );
+      bufferedPct = Math.min(
+        100,
+        Math.max(0, ((effBuf - range.start) / range.duration) * 100),
+      );
+    } else if (dur > 0) {
+      progressPct = Math.min(100, Math.max(0, (pos / dur) * 100));
+      bufferedPct = Math.min(100, Math.max(0, (effBuf / dur) * 100));
+    }
 
     if (progressBarRef.current) {
       progressBarRef.current.style.width = `${progressPct}%`;
@@ -533,15 +591,25 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
       bufferedBarRef.current.style.width = `${bufferedPct}%`;
     }
     if (currentTimeLabelRef.current) {
-      currentTimeLabelRef.current.textContent = formatTime(pos, dur >= 3600);
+      if (range.isLive) {
+        const behindLive = Math.max(0, range.end - pos);
+        currentTimeLabelRef.current.textContent =
+          behindLive < 4 ? 'LIVE' : `-${formatTime(behindLive)}`;
+      } else {
+        currentTimeLabelRef.current.textContent = formatTime(pos, dur >= 3600);
+      }
     }
     if (remainingTimeLabelRef.current) {
-      remainingTimeLabelRef.current.textContent =
-        dur > 0
-          ? showTimeRemainingRef.current
-            ? `-${formatTime(Math.max(0, dur - pos), dur >= 3600)}`
-            : formatTime(dur, dur >= 3600)
-          : '--:--';
+      if (range.isLive) {
+        remainingTimeLabelRef.current.textContent = 'LIVE';
+      } else {
+        remainingTimeLabelRef.current.textContent =
+          dur > 0
+            ? showTimeRemainingRef.current
+              ? `-${formatTime(Math.max(0, dur - pos), dur >= 3600)}`
+              : formatTime(dur, dur >= 3600)
+            : '--:--';
+      }
     }
   }, [getCurrentEffectiveTime]);
 
@@ -550,6 +618,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
   }, [
     showControls,
     duration,
+    isLiveStream,
     pendingSeekTime,
     transcodeOffset,
     showTimeRemaining,
@@ -620,7 +689,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
   }, [activeEpisode, continueWatchingId, updateProgress]);
 
   const restartTranscodeAt = useCallback(
-    (targetSec: number, autoPlay?: boolean) => {
+    (targetSec: number, autoPlay?: boolean, explicitBase?: string) => {
       const reqStart = Math.max(0, Math.floor(targetSec));
       const nextNonce = transcodeSeekNonceRef.current + 1;
       transcodeSeekNonceRef.current = nextNonce;
@@ -628,6 +697,12 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
       if (typeof autoPlay === 'boolean') {
         desiredPlayingRef.current = autoPlay;
       }
+      const chosenBase =
+        explicitBase !== undefined
+          ? explicitBase
+          : apiBaseUrlRef.current ||
+            (isRemoteTranscodeHost ? remoteBackendBase : '');
+      setActiveTranscodeBase(chosenBase);
       latestPositionRef.current = reqStart;
       pausedAtPositionRef.current = reqStart;
       isSeekingRef.current = true;
@@ -642,19 +717,22 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
       setTranscodeOffset(reqStart);
       syncTimelineDom();
     },
-    [syncTimelineDom],
+    [isRemoteTranscodeHost, remoteBackendBase, syncTimelineDom],
   );
 
-  // Fast-check backend FFmpeg capability cleanly using backendStatusStore so sleeping/unavailable remote backends do not stall playback
+  // Passive background check of optional backend capabilities (NEVER alters active playback URL!)
   useEffect(() => {
     if (
       isRemoteTranscodeHost &&
       (backendStatus === 'waking' ||
         backendStatus === 'connecting' ||
-        backendStatus === 'unavailable')
+        backendStatus === 'unavailable' ||
+        backendStatus === 'idle')
     ) {
-      setProbeAvailable(false);
-      setTranscodeAvailable(false);
+      if (backendStatus !== 'idle') {
+        setProbeAvailable(false);
+        setTranscodeAvailable(false);
+      }
       return;
     }
 
@@ -689,6 +767,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
             }
             if (info?.ffmpegAvailable !== false) {
               setApiBaseUrl(base);
+              apiBaseUrlRef.current = base;
               setTranscodeAvailable(true);
               if (info?.ffprobeAvailable === false) {
                 setProbeAvailable(bestProbe);
@@ -712,7 +791,8 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     };
   }, [isRemoteTranscodeHost, remoteBackendBase, backendStatus]);
 
-  // Effect A: Reset state strictly when the selected stream/episode changes (NEVER on async probe/health updates!)
+  // Effect A: Direct-First session reset strictly when the selected stream or episode changes
+  // (NEVER re-runs on async backend health or probe updates!)
   useEffect(() => {
     const rawLink = selectedStream?.link?.trim() || '';
     triedDecoderStagesRef.current = new Set();
@@ -723,6 +803,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     hasProbedStreamRef.current = false;
     transcodeSeekNonceRef.current = 0;
     setTranscodeSeekNonce(0);
+    seekSeqRef.current += 1;
     isSeekingRef.current = false;
     pendingSeekTargetRef.current = null;
     pendingSeekTimeRef.current = null;
@@ -733,6 +814,8 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     bufferedEndRef.current = 0;
     rawDurationRef.current = 0;
     activeSkipKeyRef.current = '';
+    isLiveStreamRef.current = false;
+    setIsLiveStream(false);
     setActiveSkipInterval(undefined);
     setPendingSeekTime(null);
     setPlaybackError(null);
@@ -749,44 +832,48 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     setBaseVttText(null);
     setActiveVttBlobUrl(null);
 
-    const isMkvContainer =
-      selectedStream?.type?.toLowerCase() === 'mkv' ||
-      rawLink.toLowerCase().includes('.mkv');
+    const inspection = inspectStreamSource({
+      url: rawLink,
+      type: selectedStream?.type,
+      headers: effectiveStreamHeaders,
+    });
+
     const curBackendStatus = backendStatusRef.current;
+    const isRemoteConnected = curBackendStatus === 'connected';
+    const preferredProxyBase = isRemoteTranscodeHost
+      ? isRemoteConnected && remoteBackendBase
+        ? remoteBackendBase
+        : netlifyFallbackBase || remoteBackendBase || ''
+      : '';
+    const hasProxyAvailable = isRemoteTranscodeHost
+      ? Boolean(netlifyFallbackBase) || (Boolean(remoteBackendBase) && isRemoteConnected)
+      : true;
+
+    // Only lazily wake remote backend when the stream genuinely requires header injection
     if (
       isRemoteTranscodeHost &&
-      (isBollyFlixProvider || isMkvContainer) &&
+      inspection.requiresHeaderProxy &&
       remoteBackendBase &&
       curBackendStatus === 'idle'
     ) {
       void wakeBackendOnStartup();
     }
-    const isRemoteUnavailable =
-      isRemoteTranscodeHost &&
-      (curBackendStatus === 'unavailable' ||
-        curBackendStatus === 'waking' ||
-        curBackendStatus === 'connecting' ||
-        !remoteBackendBase);
-    const preferSnapDeployForStream =
-      isRemoteTranscodeHost &&
-      !isRemoteUnavailable &&
-      (isBollyFlixProvider || isMkvContainer || !netlifyFallbackBase);
-    const isServerlessOrigin = isRemoteTranscodeHost || isNetlifyHost();
-    const hasAnyStreamProxy = isRemoteTranscodeHost
-      ? Boolean(netlifyFallbackBase) || !isRemoteUnavailable
-      : true;
-    const shouldStartDirectRaw =
-      !rawLink.startsWith('blob:') &&
-      !rawLink.startsWith('/api/') &&
-      (!hasAnyStreamProxy ||
-        (isServerlessOrigin &&
-          !encodedStreamHeaders &&
-          !isHlsStream &&
-          !isDashStream &&
-          !isMkvContainer));
 
-    setUseRemoteProxyFallback(preferSnapDeployForStream);
-    setUseRawUrlFallback(shouldStartDirectRaw);
+    const initialTransport = chooseInitialTransport({
+      inspection,
+      hasProxyAvailable,
+    });
+
+    setActiveProxyBase(preferredProxyBase);
+    setActiveTranscodeBase(
+      apiBaseUrlRef.current || (isRemoteTranscodeHost ? remoteBackendBase : ''),
+    );
+    // Direct-First: play original stream URL directly whenever custom header injection is not required
+    setUseRawUrlFallback(initialTransport === 'direct');
+    setDecoderMode('direct');
+    setTranscodeRequestStart(0);
+    transcodeOffsetRef.current = 0;
+    setTranscodeOffset(0);
 
     const cachedResume =
       activeEpisode?.link
@@ -808,67 +895,29 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     const normalizedResume = savedResumePos > 5 ? savedResumePos : 0;
     latestPositionRef.current = normalizedResume;
     pausedAtPositionRef.current = normalizedResume;
-
-    const initialMode: DecoderMode =
-      transcodeAvailableRef.current === true &&
-      isMkvContainer &&
-      !isHlsStream &&
-      !isDashStream &&
-      !isLocalBlob &&
-      !isRemoteUnavailable
-        ? 'hw'
-        : 'direct';
-    const initialResumeFloor = normalizedResume > 5 ? Math.floor(normalizedResume) : 0;
-    setDecoderMode(initialMode);
-    setTranscodeRequestStart(initialMode !== 'direct' ? initialResumeFloor : 0);
-    setTranscodeOffset(initialMode !== 'direct' ? initialResumeFloor : 0);
-
-    if (
-      isMkvContainer &&
-      !isHlsStream &&
-      !isDashStream &&
-      !isLocalBlob &&
-      transcodeAvailableRef.current !== false &&
-      !isRemoteUnavailable
-    ) {
-      setIsProbePending(true);
-    } else {
-      setIsProbePending(false);
-    }
   }, [
     selectedStream?.link,
     selectedStream?.server,
+    selectedStream?.type,
     selectedStreamIndex,
     streamSelectionRevision,
-    encodedStreamHeaders,
-    isHlsStream,
-    isDashStream,
-    isLocalBlob,
-    isRemoteTranscodeHost,
-    isBollyFlixProvider,
-    netlifyFallbackBase,
-    remoteBackendBase,
+    activeEpisode?.link,
   ]);
 
-  // Effect B: Non-destructive stream probe (never wipes current playback position or active timers!)
+  // Effect B: Strictly non-destructive optional metadata probe (audio/subtitle track discovery).
+  // Runs only when a backend with ffprobe is already available; NEVER wakes a cold backend or interrupts smooth native playback.
   useEffect(() => {
     const rawLink = selectedStream?.link?.trim() || '';
-    const isRemoteUnavailable =
-      isRemoteTranscodeHost &&
-      (backendStatus === 'unavailable' ||
-        backendStatus === 'waking' ||
-        backendStatus === 'connecting' ||
-        !remoteBackendBase);
-
     if (
       !rawLink ||
       rawLink.startsWith('blob:') ||
+      rawLink.startsWith('/api/') ||
       isHlsStream ||
       isDashStream ||
-      probeAvailable === false ||
-      isRemoteUnavailable
+      probeAvailable !== true ||
+      (isRemoteTranscodeHost &&
+        (backendStatus !== 'connected' || !remoteBackendBase))
     ) {
-      setIsProbePending(false);
       return;
     }
 
@@ -904,118 +953,103 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
             remoteProbeEndpointUnsupported = true;
           }
         } catch {
-          // Transient error — do not permanently disable probing for session
+          // Transient error — ignore silently so direct playback is unaffected
         }
       }
-      throw new Error('Probe endpoint unavailable');
+      return null;
     };
 
-    probeStreamWithFallback()
-      .then(({base, info}) => {
-        if (cancelled || !info) return;
-        setApiBaseUrl(prev => (prev === base ? prev : base));
-        setTranscodeAvailable(true);
-        if (typeof info.duration === 'number' && info.duration > 0) {
-          setProbedDuration(info.duration);
+    void probeStreamWithFallback().then(result => {
+      if (cancelled || !result?.info) return;
+      const {base, info} = result;
+      apiBaseUrlRef.current = base;
+      setApiBaseUrl(prev => (prev === base ? prev : base));
+      if (typeof info.duration === 'number' && info.duration > 0) {
+        setProbedDuration(info.duration);
+      }
+      if (info.height > 0) {
+        setProbedResolution(`${info.height}p`);
+        if (info.width > 0) {
+          setProbedDimensions({width: info.width, height: info.height});
         }
-        if (info.height > 0) {
-          setProbedResolution(`${info.height}p`);
-          if (info.width > 0) {
-            setProbedDimensions({width: info.width, height: info.height});
-          }
-        }
-        if (info.videoCodec) {
-          setProbedVideoCodec(String(info.videoCodec));
-        }
-        if (Array.isArray(info.audioTracks) && info.audioTracks.length > 0) {
-          setProbedAudioTracks(
-            info.audioTracks.map((a: any, idx: number) => ({
-              id: idx,
-              label: formatLang(a.language, `Audio ${idx + 1}`),
-              detail: [
-                a.codec?.toUpperCase(),
-                a.channels ? `${a.channels}ch` : null,
-                a.title,
-              ]
+      }
+      if (info.videoCodec) {
+        setProbedVideoCodec(String(info.videoCodec));
+      }
+      if (Array.isArray(info.audioTracks) && info.audioTracks.length > 0) {
+        setProbedAudioTracks(
+          info.audioTracks.map((a: any, idx: number) => ({
+            id: idx,
+            label: formatLang(a.language, `Audio ${idx + 1}`),
+            detail: [
+              a.codec?.toUpperCase(),
+              a.channels ? `${a.channels}ch` : null,
+              a.title,
+            ]
+              .filter(Boolean)
+              .join(' · '),
+            language: a.language,
+            source: 'probed' as const,
+          })),
+        );
+      }
+      if (Array.isArray(info.subtitleTracks) && info.subtitleTracks.length > 0) {
+        setProbedSubTracks(
+          info.subtitleTracks.map((s: any, idx: number) => {
+            const subParams = new URLSearchParams({
+              url: rawLink,
+              track: String(idx),
+            });
+            if (encodedStreamHeaders) {
+              subParams.set('headers', encodedStreamHeaders);
+            }
+            return {
+              id: `embedded-${idx}`,
+              title: formatLang(s.language, `Subtitle ${idx + 1}`),
+              detail: [s.codec?.toUpperCase(), s.title, 'Embedded']
                 .filter(Boolean)
                 .join(' · '),
-              language: a.language,
-              source: 'probed' as const,
-            })),
-          );
-        }
-        if (Array.isArray(info.subtitleTracks) && info.subtitleTracks.length > 0) {
-          setProbedSubTracks(
-            info.subtitleTracks.map((s: any, idx: number) => {
-              const subParams = new URLSearchParams({
-                url: rawLink,
-                track: String(idx),
-              });
-              if (encodedStreamHeaders) {
-                subParams.set('headers', encodedStreamHeaders);
-              }
-              return {
-                id: `embedded-${idx}`,
-                title: formatLang(s.language, `Subtitle ${idx + 1}`),
-                detail: [s.codec?.toUpperCase(), s.title, 'Embedded']
-                  .filter(Boolean)
-                  .join(' · '),
-                language: s.language || 'en',
-                uri: `${base}/api/subtitle-extract?${subParams.toString()}`,
-              };
-            }),
-          );
-        }
-        // Switch to FFmpeg remux/transcode only when browser codec/container capability actually requires it.
-        // Never interrupt VP9/AV1/supported HEVC direct playback with slow CPU transcoding!
-        const codecDecision = probeBrowserCodecSupport(
-          info.videoCodec,
-          Array.isArray(info.audioTracks)
-            ? info.audioTracks.map((a: any) => String(a.codec || ''))
-            : [],
-          String(info.formatName || ''),
+              language: s.language || 'en',
+              uri: `${base}/api/subtitle-extract?${subParams.toString()}`,
+            };
+          }),
         );
-        const videoEl = videoRef.current;
-        const alreadyDecodingSmoothly = Boolean(
-          videoEl &&
-            !videoEl.error &&
-            videoEl.readyState >= 3 &&
-            videoEl.videoWidth > 0 &&
-            !codecDecision.incompatibleAudio,
+      }
+      // Only escalate from direct to FFmpeg if audio codec is genuinely unplayable by browser (AC3/EAC3/DTS -> silent video)
+      // or video codec is unsupported and the <video> element produced no video track at all.
+      const codecDecision = probeBrowserCodecSupport(
+        info.videoCodec,
+        Array.isArray(info.audioTracks)
+          ? info.audioTracks.map((a: any) => String(a.codec || ''))
+          : [],
+        String(info.formatName || ''),
+      );
+      const videoEl = videoRef.current;
+      const missingVideoTrack = Boolean(
+        videoEl &&
+          videoEl.readyState >= 1 &&
+          videoEl.videoWidth === 0 &&
+          !codecDecision.videoSupported,
+      );
+      if (
+        transcodeAvailableRef.current === true &&
+        (codecDecision.incompatibleAudio || missingVideoTrack)
+      ) {
+        const targetMode: DecoderMode = !codecDecision.videoSupported ? 'sw' : 'hw';
+        const curPos = Math.floor(
+          latestPositionRef.current > 3
+            ? latestPositionRef.current
+            : videoEl?.currentTime || 0,
         );
-        if (codecDecision.recommendedMode !== 'direct' && !alreadyDecodingSmoothly) {
-          const targetMode: DecoderMode = codecDecision.recommendedMode;
-          const curPos = Math.floor(
-            latestPositionRef.current > 5
-              ? latestPositionRef.current
-              : videoEl?.currentTime || 0,
-          );
-          setDecoderMode(prev => {
-            if (prev === 'direct') {
-              setTranscodeRequestStart(curPos);
-              transcodeOffsetRef.current = curPos;
-              setTranscodeOffset(curPos);
-              return targetMode;
-            }
-            if (targetMode === 'sw' && prev === 'hw') {
-              setTranscodeRequestStart(curPos);
-              transcodeOffsetRef.current = curPos;
-              setTranscodeOffset(curPos);
-              return 'sw';
-            }
-            return prev;
-          });
-        }
-        setIsProbePending(false);
-      })
-      .catch(() => {
-        if (cancelled) return;
-        setTranscodeAvailable(false);
-        setDecoderMode('direct');
-        setTranscodeRequestStart(0);
-        setTranscodeOffset(0);
-        setIsProbePending(false);
-      });
+        setDecoderMode(prev => {
+          if (prev === 'direct') {
+            restartTranscodeAt(curPos, desiredPlayingRef.current, base);
+            return targetMode;
+          }
+          return prev;
+        });
+      }
+    });
 
     return () => {
       cancelled = true;
@@ -1030,6 +1064,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     backendStatus,
     isRemoteTranscodeHost,
     remoteBackendBase,
+    restartTranscodeAt,
   ]);
 
   // Refine transcodeOffset & subtitle start offset to the actual keyframe FFmpeg starts on when seeking in HW (-c:v copy) mode
@@ -1049,7 +1084,9 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 4500);
     const transcodeBase =
-      apiBaseUrl || (isRemoteTranscodeHost ? remoteBackendBase : '');
+      activeTranscodeBase ||
+      apiBaseUrlRef.current ||
+      (isRemoteTranscodeHost ? remoteBackendBase : '');
     const kfParams = new URLSearchParams({
       url: selectedStream.link.trim(),
       start: String(expectedReqStart),
@@ -1071,6 +1108,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
           data.keyframeSec >= 0 &&
           Math.abs(data.keyframeSec - expectedReqStart) < 30
         ) {
+          transcodeOffsetRef.current = data.keyframeSec;
           setTranscodeOffset(data.keyframeSec);
         }
       })
@@ -1089,7 +1127,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     transcodeSeekNonce,
     selectedStream?.link,
     isLocalBlob,
-    apiBaseUrl,
+    activeTranscodeBase,
     isRemoteTranscodeHost,
     remoteBackendBase,
     encodedStreamHeaders,
@@ -1112,13 +1150,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
   }, [probedSubTracks, externalSubs]);
 
   const isSnapDeployConnected = backendStatus === 'connected';
-  const streamProxyBase = isRemoteTranscodeHost
-    ? useRemoteProxyFallback && remoteBackendBase && isSnapDeployConnected
-      ? remoteBackendBase
-      : netlifyFallbackBase || remoteBackendBase || ''
-    : useRemoteProxyFallback && remoteBackendBase
-      ? remoteBackendBase
-      : '';
+  const streamProxyBase = activeProxyBase;
   const streamProxyBaseRef = useRef<string>(streamProxyBase);
   streamProxyBaseRef.current = streamProxyBase;
   const useRawUrlFallbackRef = useRef<boolean>(useRawUrlFallback);
@@ -1249,61 +1281,42 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     [selectedStream?.link, streamProxyBase, formatProxyFailureMessage],
   );
 
-  // Build resolved playback URL
+  // Build resolved playback URL (frozen per transport attempt: ZERO dependency on async backendStatus/apiBaseUrl!)
   const resolvedVideoUrl = useMemo(() => {
     const rawLink = selectedStream?.link?.trim() || '';
-    if (!rawLink || isProbePending) return '';
+    if (!rawLink) return '';
     if (rawLink.startsWith('blob:') || rawLink.startsWith('/api/')) {
       return rawLink;
     }
 
-    // Direct user-browser IP fallback (used only after /api/stream-proxy fails)
-    if (useRawUrlFallback) {
+    // Direct-First: play original stream URL directly without proxy or FFmpeg whenever possible
+    if (decoderMode === 'direct' && useRawUrlFallback) {
       return rawLink;
     }
 
-    if (
-      isHlsStream ||
-      isDashStream ||
-      decoderMode === 'direct' ||
-      transcodeAvailable !== true
-    ) {
-      const params = new URLSearchParams({url: rawLink});
-      if (encodedStreamHeaders) {
-        params.set('headers', encodedStreamHeaders);
-      }
-      return `${streamProxyBase}/api/stream-proxy?${params.toString()}`;
+    if (isHlsStream || isDashStream || decoderMode === 'direct') {
+      return buildProxyStreamUrl(rawLink, activeProxyBase, encodedStreamHeaders);
     }
 
-    // Live FFmpeg Remux ('hw') or Software Transcode ('sw')
-    const transcodeBase =
-      apiBaseUrl || (isRemoteTranscodeHost ? remoteBackendBase : '');
-    const params = new URLSearchParams({
-      url: rawLink,
-      start: String(Math.floor(transcodeRequestStart)),
-      audio: String(selectedAudioTrackId),
-      mode: decoderMode === 'sw' ? 'sw' : 'auto',
-      v: String(transcodeSeekNonce),
+    // Fallback FFmpeg Remux ('hw') or Software Transcode ('sw') — only used on native decode failure or manual track/decoder switch
+    return buildTranscodeStreamUrl({
+      rawUrl: rawLink,
+      transcodeBase: activeTranscodeBase,
+      startSec: transcodeRequestStart,
+      audioTrackId: selectedAudioTrackId,
+      mode: decoderMode === 'sw' ? 'sw' : 'hw',
+      nonce: transcodeSeekNonce,
+      allowHevc: decoderMode !== 'sw' && isBrowserHevcSupported(),
+      encodedHeaders: encodedStreamHeaders,
     });
-    if (decoderMode !== 'sw' && isBrowserHevcSupported()) {
-      params.set('allowHevc', '1');
-    }
-    if (encodedStreamHeaders) {
-      params.set('headers', encodedStreamHeaders);
-    }
-    return `${transcodeBase}/api/transcode-stream?${params.toString()}`;
   }, [
     selectedStream?.link,
-    isProbePending,
     isHlsStream,
     isDashStream,
     decoderMode,
-    transcodeAvailable,
-    apiBaseUrl,
-    streamProxyBase,
-    remoteBackendBase,
-    isRemoteTranscodeHost,
     useRawUrlFallback,
+    activeProxyBase,
+    activeTranscodeBase,
     transcodeRequestStart,
     transcodeSeekNonce,
     selectedAudioTrackId,
@@ -1315,6 +1328,9 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     if (resolvedVideoUrl.startsWith('/') || resolvedVideoUrl.startsWith('blob:')) {
       return true;
     }
+    if (typeof window !== 'undefined' && resolvedVideoUrl.startsWith(window.location.origin)) {
+      return true;
+    }
     if (remoteBackendBase && resolvedVideoUrl.startsWith(remoteBackendBase)) {
       return true;
     }
@@ -1324,7 +1340,93 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     return false;
   }, [resolvedVideoUrl, remoteBackendBase, netlifyFallbackBase]);
 
-  // Attach HLS.js, DASH.js, or HTML5 Video source
+  // Escalate cleanly from direct -> proxy (with optional lazy wake on static host) -> remote proxy -> raw -> next server
+  const escalateStreamTransportOnFailure = useCallback(
+    (sourceType: 'hls' | 'dash') => {
+      const tried = triedDecoderStagesRef.current;
+      const curRaw = useRawUrlFallbackRef.current;
+
+      if (curRaw && !isLocalBlob && !tried.has('proxy-after-direct')) {
+        tried.add('proxy-after-direct');
+        if (isRemoteTranscodeHost) {
+          if (remoteBackendBase) {
+            void ensureBackendAwakeForFeature(12000).then(ok => {
+              if (ok) {
+                setActiveProxyBase(remoteBackendBase);
+                setUseRawUrlFallback(false);
+              } else if (netlifyFallbackBase) {
+                setActiveProxyBase(netlifyFallbackBase);
+                setUseRawUrlFallback(false);
+              } else {
+                const switched = switchToNextStream();
+                if (!switched) {
+                  setPlaybackError(
+                    `${sourceType.toUpperCase()} stream failed direct playback and remote proxy backend is unavailable.`,
+                  );
+                  setIsBuffering(false);
+                }
+              }
+            });
+            return true;
+          }
+          if (netlifyFallbackBase) {
+            setActiveProxyBase(netlifyFallbackBase);
+            setUseRawUrlFallback(false);
+            return true;
+          }
+          return false;
+        }
+        setActiveProxyBase('');
+        setUseRawUrlFallback(false);
+        return true;
+      }
+
+      if (
+        !curRaw &&
+        Boolean(remoteBackendBase) &&
+        streamProxyBaseRef.current !== remoteBackendBase &&
+        !tried.has('remote-proxy')
+      ) {
+        tried.add('remote-proxy');
+        void ensureBackendAwakeForFeature(12000).then(ok => {
+          if (ok) {
+            setActiveProxyBase(remoteBackendBase);
+            setUseRawUrlFallback(false);
+          } else if (!tried.has('raw-after-proxy') && !isLocalBlob) {
+            tried.add('raw-after-proxy');
+            setUseRawUrlFallback(true);
+          }
+        });
+        return true;
+      }
+
+      if (!curRaw && !isLocalBlob && !tried.has('raw-after-proxy')) {
+        tried.add('raw-after-proxy');
+        if (lastProxyErrorUrlRef.current) {
+          void inspectProxyFailure(
+            lastProxyErrorUrlRef.current,
+            selectedStream?.link,
+            true,
+          );
+        }
+        setUseRawUrlFallback(true);
+        return true;
+      }
+
+      return false;
+    },
+    [
+      isLocalBlob,
+      isRemoteTranscodeHost,
+      remoteBackendBase,
+      netlifyFallbackBase,
+      switchToNextStream,
+      inspectProxyFailure,
+      selectedStream?.link,
+    ],
+  );
+
+  // Attach exactly ONE playback engine (dashjs | hlsjs | native-hls | native-html5)
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !resolvedVideoUrl) return;
@@ -1335,12 +1437,15 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
       video.removeAttribute('referrerpolicy');
     }
 
+    // Atomic teardown of any previous engine before attaching a new one
     if (hlsRef.current) {
       hlsRef.current.destroy();
       hlsRef.current = null;
     }
     if (dashRef.current) {
-      dashRef.current.reset();
+      try {
+        dashRef.current.reset();
+      } catch {}
       dashRef.current = null;
     }
 
@@ -1348,6 +1453,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     setIsBuffering(true);
     pendingDirectResumeRef.current = 0;
 
+    const engineKind = activeEngineKindRef.current;
     const cachedResumePos =
       activeEpisode?.link
         ? cacheStorage.getObject<number>(`resume_${activeEpisode.link}`) || 0
@@ -1359,7 +1465,23 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
           ? cachedResumePos
           : 0;
 
-    if (isDashStream) {
+    // Expose non-reactive diagnostic state for verification without causing React renders
+    if (typeof window !== 'undefined') {
+      (window as any).__vegaPlayerDebug = {
+        engine: engineKind,
+        transport:
+          decoderMode === 'direct'
+            ? useRawUrlFallback
+              ? 'direct'
+              : 'proxy'
+            : decoderMode,
+        resolvedUrl: resolvedVideoUrl,
+        rawUrl: selectedStream?.link || '',
+        episodeLink: activeEpisode?.link || '',
+      };
+    }
+
+    if (engineKind === 'dashjs') {
       video.removeAttribute('src');
       const player = dashjs.MediaPlayer().create();
       dashRef.current = player;
@@ -1390,17 +1512,23 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
         ) {
           return request;
         }
-        const params = new URLSearchParams({url: request.url});
-        if (encodedStreamHeadersRef.current) {
-          params.set('headers', encodedStreamHeadersRef.current);
-        }
-        request.url = `${streamProxyBaseRef.current}/api/stream-proxy?${params.toString()}`;
+        request.url = buildProxyStreamUrl(
+          request.url,
+          streamProxyBaseRef.current,
+          encodedStreamHeadersRef.current,
+        );
         return request;
       });
 
       player.on(dashjs.MediaPlayer.events.STREAM_INITIALIZED, () => {
+        const isDyn =
+          typeof player.isDynamic === 'function' ? Boolean(player.isDynamic()) : false;
+        isLiveStreamRef.current = isDyn;
+        setIsLiveStream(isDyn);
+
         const dashDur = Number(player.duration?.() || 0);
-        if (Number.isFinite(dashDur) && dashDur > 0 && dashDur < 86400) {
+        if (!isDyn && Number.isFinite(dashDur) && dashDur > 0 && dashDur < 86400) {
+          rawDurationRef.current = dashDur;
           setRawVideoDuration(dashDur);
         }
 
@@ -1462,6 +1590,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
       player.on(dashjs.MediaPlayer.events.PLAYBACK_SEEKED, () => {
         isSeekingRef.current = false;
         pendingSeekTargetRef.current = null;
+        pendingSeekTimeRef.current = null;
         setPendingSeekTime(null);
         setIsBuffering(false);
       });
@@ -1469,48 +1598,23 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
       player.on(dashjs.MediaPlayer.events.ERROR, (ev: any) => {
         const msg =
           ev?.error?.message || ev?.error || 'DASH manifest/segment error';
-        const tried = triedDecoderStagesRef.current;
         if (resolvedVideoUrl.includes('/api/stream-proxy')) {
           lastProxyErrorUrlRef.current = resolvedVideoUrl;
         }
-        if (
-          !useRemoteProxyFallback &&
-          Boolean(remoteBackendBase) &&
-          streamProxyBase !== remoteBackendBase &&
-          !tried.has('remote')
-        ) {
-          tried.add('remote');
-          void ensureBackendAwakeForFeature(12000).then(ok => {
-            if (ok) {
-              setUseRemoteProxyFallback(true);
-            } else if (!useRawUrlFallback && !isLocalBlob && !tried.has('raw')) {
-              tried.add('raw');
-              setUseRawUrlFallback(true);
-            }
-          });
-        } else if (!useRawUrlFallback && !isLocalBlob && !tried.has('raw')) {
-          tried.add('raw');
-          if (lastProxyErrorUrlRef.current) {
-            void inspectProxyFailure(
-              lastProxyErrorUrlRef.current,
-              selectedStream?.link,
-              true,
-            );
-          }
-          setUseRawUrlFallback(true);
-        } else {
-          const diagUrl = lastProxyErrorUrlRef.current || resolvedVideoUrl;
-          const failedLink = selectedStream?.link;
-          const switched = switchToNextStream();
-          if (!switched) {
-            setPlaybackError(
-              lastProxyDiagnosticRef.current ||
-                `DASH Playback Error: ${String(msg)}`,
-            );
-            setIsBuffering(false);
-            if (diagUrl && !lastProxyDiagnosticRef.current) {
-              void inspectProxyFailure(diagUrl, failedLink, true);
-            }
+        if (escalateStreamTransportOnFailure('dash')) {
+          return;
+        }
+        const diagUrl = lastProxyErrorUrlRef.current || resolvedVideoUrl;
+        const failedLink = selectedStream?.link;
+        const switched = switchToNextStream();
+        if (!switched) {
+          setPlaybackError(
+            lastProxyDiagnosticRef.current ||
+              `DASH Playback Error: ${String(msg)}`,
+          );
+          setIsBuffering(false);
+          if (diagUrl && diagUrl.includes('/api/stream-proxy') && !lastProxyDiagnosticRef.current) {
+            void inspectProxyFailure(diagUrl, failedLink, true);
           }
         }
       });
@@ -1521,32 +1625,39 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
         desiredPlayingRef.current,
         resumeTargetPos > 5 ? resumeTargetPos : undefined,
       );
-    } else if (isHlsStream && Hls.isSupported()) {
+    } else if (engineKind === 'hlsjs') {
       video.removeAttribute('src');
-      const hls = new Hls(
-        createOptimizedHlsConfig({
-          startPosition: resumeTargetPos > 5 ? resumeTargetPos : -1,
-          isShortForm: false,
-          xhrSetup: (xhr, reqUrl) => {
-            if (
-              !useRawUrlFallbackRef.current &&
-              reqUrl &&
-              !reqUrl.startsWith('blob:') &&
-              !reqUrl.includes('/api/stream-proxy')
-            ) {
-              const params = new URLSearchParams({url: reqUrl});
-              if (encodedStreamHeadersRef.current) {
-                params.set('headers', encodedStreamHeadersRef.current);
-              }
-              xhr.open(
-                'GET',
-                `${streamProxyBaseRef.current}/api/stream-proxy?${params.toString()}`,
-                true,
-              );
+      const baseHlsCfg = createOptimizedHlsConfig({
+        startPosition: resumeTargetPos > 5 ? resumeTargetPos : -1,
+        isShortForm: false,
+        xhrSetup: (xhr, reqUrl) => {
+          if (
+            !useRawUrlFallbackRef.current &&
+            reqUrl &&
+            !reqUrl.startsWith('blob:') &&
+            !reqUrl.includes('/api/stream-proxy')
+          ) {
+            const proxied = buildProxyStreamUrl(
+              reqUrl,
+              streamProxyBaseRef.current,
+              encodedStreamHeadersRef.current,
+            );
+            if (proxied) {
+              xhr.open('GET', proxied, true);
             }
-          },
-        }),
-      );
+          }
+        },
+      });
+      const hls = new Hls({
+        ...baseHlsCfg,
+        ...(useRawUrlFallback
+          ? {
+              manifestLoadingMaxRetry: 0,
+              levelLoadingMaxRetry: 1,
+              manifestLoadingRetryDelay: 250,
+            }
+          : {}),
+      });
       hlsRef.current = hls;
 
       hls.loadSource(resolvedVideoUrl);
@@ -1596,13 +1707,19 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
       });
 
       hls.on(Hls.Events.LEVEL_LOADED, (_event, data) => {
+        const liveFlag = Boolean(data?.details?.live);
+        if (liveFlag !== isLiveStreamRef.current) {
+          isLiveStreamRef.current = liveFlag;
+          setIsLiveStream(liveFlag);
+        }
         const totalDur = Number(data?.details?.totalduration || 0);
         if (
-          !data?.details?.live &&
+          !liveFlag &&
           Number.isFinite(totalDur) &&
           totalDur > 0 &&
           totalDur < 86400
         ) {
+          rawDurationRef.current = totalDur;
           setRawVideoDuration(totalDur);
         }
       });
@@ -1672,13 +1789,27 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
           lastProxyDiagnosticRef.current = formatted;
         }
 
-        const tried = triedDecoderStagesRef.current;
         if (
           data.type === Hls.ErrorTypes.MEDIA_ERROR &&
           hlsMediaRecoverAttempts < 2
         ) {
           hlsMediaRecoverAttempts += 1;
           hls.recoverMediaError();
+          return;
+        }
+
+        // When trying direct transport first, CORS blocks appear as status === 0
+        // (and hotlink blocks as 401/403). Escalate immediately to proxy instead of
+        // wasting 15-20s retrying a blocked origin.
+        const isDirectOriginBlock =
+          useRawUrlFallbackRef.current &&
+          data.type === Hls.ErrorTypes.NETWORK_ERROR &&
+          (!net ||
+            net.status === 0 ||
+            net.status === 401 ||
+            net.status === 403);
+
+        if (isDirectOriginBlock && escalateStreamTransportOnFailure('hls')) {
           return;
         }
 
@@ -1694,65 +1825,43 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
           return;
         }
 
-        if (
-          !useRemoteProxyFallback &&
-          Boolean(remoteBackendBase) &&
-          streamProxyBase !== remoteBackendBase &&
-          !tried.has('remote')
-        ) {
-          tried.add('remote');
-          if (resolvedVideoUrl.includes('/api/stream-proxy')) {
-            lastProxyErrorUrlRef.current = resolvedVideoUrl;
-          }
-          void ensureBackendAwakeForFeature(12000).then(ok => {
-            if (ok) {
-              setUseRemoteProxyFallback(true);
-            } else if (!useRawUrlFallback && !isLocalBlob && !tried.has('raw')) {
-              tried.add('raw');
-              setUseRawUrlFallback(true);
-            }
-          });
-        } else if (!useRawUrlFallback && !isLocalBlob && !tried.has('raw')) {
-          tried.add('raw');
-          const failedProxyUrl =
-            data.url && data.url.includes('/api/stream-proxy')
-              ? data.url
-              : resolvedVideoUrl.includes('/api/stream-proxy')
-                ? resolvedVideoUrl
-                : '';
-          if (failedProxyUrl) {
-            lastProxyErrorUrlRef.current = failedProxyUrl;
-            if (!lastProxyDiagnosticRef.current) {
-              void inspectProxyFailure(
-                failedProxyUrl,
-                selectedStream?.link,
-                true,
-              );
-            }
-          }
-          setUseRawUrlFallback(true);
-        } else {
-          const diagUrl =
-            lastProxyErrorUrlRef.current ||
-            (data.url && data.url.includes('/api/stream-proxy')
-              ? data.url
-              : resolvedVideoUrl);
-          const failedLink = selectedStream?.link;
-          const switched = switchToNextStream();
-          if (!switched) {
-            setPlaybackError(
-              lastProxyDiagnosticRef.current ||
-                `HLS Playback Error: ${data.details || 'Stream unreachable'}`,
-            );
-            setIsBuffering(false);
-            if (diagUrl && !lastProxyDiagnosticRef.current) {
-              void inspectProxyFailure(diagUrl, failedLink, true);
-            }
+        const failedProxyUrl =
+          data.url && data.url.includes('/api/stream-proxy')
+            ? data.url
+            : resolvedVideoUrl.includes('/api/stream-proxy')
+              ? resolvedVideoUrl
+              : '';
+        if (failedProxyUrl) {
+          lastProxyErrorUrlRef.current = failedProxyUrl;
+        }
+
+        if (escalateStreamTransportOnFailure('hls')) {
+          return;
+        }
+
+        const diagUrl = lastProxyErrorUrlRef.current || resolvedVideoUrl;
+        const failedLink = selectedStream?.link;
+        const switched = switchToNextStream();
+        if (!switched) {
+          setPlaybackError(
+            lastProxyDiagnosticRef.current ||
+              `HLS Playback Error: ${data.details || 'Stream unreachable'}`,
+          );
+          setIsBuffering(false);
+          if (diagUrl && diagUrl.includes('/api/stream-proxy') && !lastProxyDiagnosticRef.current) {
+            void inspectProxyFailure(diagUrl, failedLink, true);
           }
         }
       });
     } else {
-      setQualityOptions([{id: -1, label: 'Auto', detail: 'Direct stream'}]);
+      // Native HLS (Safari/iOS) OR Native HTML5 (<video> MP4 / WebM / playable MKV / blob / fallback FFmpeg fMP4)
+      setQualityOptions([
+        {
+          id: -1,
+          label: 'Auto',
+          detail: engineKind === 'native-hls' ? 'Native HLS' : 'Direct stream',
+        },
+      ]);
       setSelectedQualityId(-1);
       setHlsAudioTracks([]);
 
@@ -1768,11 +1877,13 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
         hlsRef.current = null;
       }
       if (dashRef.current) {
-        dashRef.current.reset();
+        try {
+          dashRef.current.reset();
+        } catch {}
         dashRef.current = null;
       }
     };
-  }, [resolvedVideoUrl, streamSelectionRevision]);
+  }, [resolvedVideoUrl, streamSelectionRevision, activeEpisode?.link]);
 
   // Attach requestVideoFrameCallback monitor once to the stable <video> element (zero React re-renders!)
   useEffect(() => {
@@ -2038,51 +2149,30 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     return () => clearInterval(interval);
   }, [sleepOption, showToast]);
 
-  const isWithinBufferedRange = useCallback(
-    (video: HTMLVideoElement, targetTimeSec: number): boolean => {
-      try {
-        const ranges = video.buffered;
-        for (let i = 0; i < ranges.length; i++) {
-          const start = ranges.start(i);
-          const end = ranges.end(i);
-          if (
-            targetTimeSec >= Math.max(0, start - 0.05) &&
-            targetTimeSec <= end - 0.1
-          ) {
-            return true;
-          }
-        }
-      } catch {
-        // Ignore invalid TimeRanges access
-      }
-      return false;
-    },
-    [],
-  );
-
   const seekTo = useCallback(
     (targetSec: number) => {
       const video = videoRef.current;
       if (!video) return;
-      const maxDur =
-        duration > 0
-          ? duration
-          : Number.isFinite(video.duration) && video.duration > 0
-            ? video.duration
-            : 0;
-      const clamped = Math.max(
-        0,
-        maxDur > 0 ? Math.min(Math.max(0, maxDur - 0.5), targetSec) : targetSec,
-      );
+
+      const range = getSeekableTimelineRange(video, {
+        probedDuration: duration,
+        hls: hlsRef.current,
+        dash: dashRef.current,
+        isTranscode: isUsingTranscodeEngine,
+      });
+      const maxDur = range.isLive ? range.end : range.duration;
+      const clamped = clampSeekTargetToRange(targetSec, range);
+      seekSeqRef.current += 1;
 
       if (isUsingTranscodeEngine) {
-        const relTarget = clamped - transcodeOffset;
+        const currentOffset = transcodeOffsetRef.current;
+        const relTarget = clamped - currentOffset;
         const canSeekInsideCurrentStream =
           !video.error &&
           !video.ended &&
           video.readyState >= 2 &&
           relTarget >= 0 &&
-          isWithinBufferedRange(video, relTarget);
+          isTimeInBufferedRanges(video, relTarget);
 
         if (canSeekInsideCurrentStream) {
           isSeekingRef.current = true;
@@ -2102,21 +2192,28 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
         return;
       }
 
-      if (isDashStream && dashRef.current) {
+      if (activeEngineKindRef.current === 'dashjs' && dashRef.current) {
         isSeekingRef.current = true;
         pendingSeekTargetRef.current = clamped;
         pendingSeekTimeRef.current = clamped;
         setPendingSeekTime(clamped);
+        setIsBuffering(true);
         latestPositionRef.current = clamped;
         pausedAtPositionRef.current = clamped;
         try {
-          dashRef.current.seek(clamped);
+          if (range.isLive) {
+            dashRef.current.seek(Math.max(0, clamped - range.start));
+          } else {
+            dashRef.current.seek(clamped);
+          }
         } catch {
           video.currentTime = clamped;
         }
         rawTimeRef.current = clamped;
         syncTimelineDom();
-        persistProgressNow(clamped, maxDur, true);
+        if (!range.isLive) {
+          persistProgressNow(clamped, maxDur, true);
+        }
         return;
       }
 
@@ -2131,10 +2228,15 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
         return;
       }
 
-      if (!isHlsStream && video.seekable && video.seekable.length > 0) {
+      if (
+        !isHlsStream &&
+        !range.isLive &&
+        video.seekable &&
+        video.seekable.length > 0
+      ) {
         const maxSeekable = video.seekable.end(video.seekable.length - 1);
         if (maxSeekable < 2 && clamped > 5) {
-          if (transcodeAvailable === true && !isLocalBlob) {
+          if (transcodeAvailableRef.current === true && !isLocalBlob) {
             setDecoderMode('hw');
             restartTranscodeAt(clamped, desiredPlayingRef.current);
             persistProgressNow(clamped, maxDur, true);
@@ -2152,7 +2254,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
         }
       }
 
-      lastRequestedDirectSeekRef.current = !isHlsStream ? clamped : 0;
+      lastRequestedDirectSeekRef.current = !isHlsStream && !range.isLive ? clamped : 0;
       isSeekingRef.current = true;
       pendingSeekTargetRef.current = clamped;
       pendingSeekTimeRef.current = clamped;
@@ -2163,18 +2265,16 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
       video.currentTime = clamped;
       rawTimeRef.current = clamped;
       syncTimelineDom();
-      persistProgressNow(clamped, maxDur, true);
+      if (!range.isLive) {
+        persistProgressNow(clamped, maxDur, true);
+      }
     },
     [
       duration,
       isUsingTranscodeEngine,
-      transcodeOffset,
-      isWithinBufferedRange,
       persistProgressNow,
       restartTranscodeAt,
-      isDashStream,
       isHlsStream,
-      transcodeAvailable,
       isLocalBlob,
       showToast,
       syncTimelineDom,
@@ -2198,26 +2298,31 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
     if (video.paused) {
       desiredPlayingRef.current = true;
       if (isUsingTranscodeEngine) {
-        const engineNow = transcodeOffset + video.currentTime;
-        const expectedPos =
-          pausedAtPositionRef.current > 5
-            ? pausedAtPositionRef.current
-            : latestPositionRef.current;
+        const currentOffset = transcodeOffsetRef.current;
+        const engineNow = currentOffset + video.currentTime;
+        const expectedPos = Math.max(
+          pausedAtPositionRef.current,
+          latestPositionRef.current,
+        );
+        const pipeReset = isSuspiciousTranscodeReset({
+          isTranscode: true,
+          videoCurrentTime: video.currentTime,
+          transcodeOffset: currentOffset,
+          lastConfirmedEffectivePos: expectedPos,
+        });
         if (
           video.error ||
           video.ended ||
-          video.readyState === 0 ||
-          (expectedPos > 10 && engineNow + 10 < expectedPos)
+          video.readyState < 2 ||
+          pipeReset ||
+          (expectedPos > currentOffset + 3 && engineNow + 3 < expectedPos)
         ) {
           restartTranscodeAt(expectedPos, true);
           return;
         }
-      } else if (
-        pausedAtPositionRef.current > 10 &&
-        video.currentTime + 10 < pausedAtPositionRef.current
-      ) {
-        seekTo(pausedAtPositionRef.current);
       }
+      // For direct, HLS, and DASH streams, <video>.currentTime is the canonical timeline:
+      // NEVER overwrite it on resume!
       video.play().catch(() => {
         if (isUsingTranscodeEngine && latestPositionRef.current > 0) {
           restartTranscodeAt(latestPositionRef.current, true);
@@ -2228,28 +2333,86 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
       video.pause();
     }
   };
+  const togglePlayRef = useRef<() => void>(() => {});
+  togglePlayRef.current = togglePlay;
+  const seekByRef = useRef<(delta: number, side?: 'left' | 'right') => void>(() => {});
+  seekByRef.current = seekBy;
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (settingsOpen || episodeDrawerOpen) return;
+
+      if (e.key === ' ' || e.key === 'k' || e.key === 'K') {
+        e.preventDefault();
+        if (target && target.tagName === 'BUTTON') {
+          target.blur();
+        }
+        togglePlayRef.current();
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        seekByRef.current(-seekInterval, 'left');
+      } else if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        seekByRef.current(seekInterval, 'right');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [settingsOpen, episodeDrawerOpen, seekInterval]);
   const cycleDecoderMode = () => {
     const savedPos = Math.floor(
       latestPositionRef.current || getCurrentEffectiveTime(),
     );
-    const order: DecoderMode[] = ['hw', 'sw', 'direct'];
+    const order: DecoderMode[] = ['direct', 'hw', 'sw'];
     const next = order[(order.indexOf(decoderMode) + 1) % order.length];
     if (next === 'direct') {
       pendingDirectResumeRef.current = savedPos;
       setTranscodeRequestStart(0);
       transcodeOffsetRef.current = 0;
       setTranscodeOffset(0);
-    } else {
-      restartTranscodeAt(savedPos, desiredPlayingRef.current);
+      setDecoderMode('direct');
+      showToast('Switched to Direct Stream');
+      return;
     }
+    if (transcodeAvailableRef.current !== true) {
+      if (isRemoteTranscodeHost && remoteBackendBase) {
+        showToast('Waking FFmpeg backend...');
+        void ensureBackendAwakeForFeature(12000).then(ok => {
+          if (ok) {
+            setTranscodeAvailable(true);
+            setApiBaseUrl(remoteBackendBase);
+            apiBaseUrlRef.current = remoteBackendBase;
+            restartTranscodeAt(savedPos, desiredPlayingRef.current, remoteBackendBase);
+            setDecoderMode(next);
+            showToast(
+              next === 'hw'
+                ? 'Switched to HW Decoder (FFmpeg Remux)'
+                : 'Switched to SW Decoder (FFmpeg Transcode)',
+            );
+          } else {
+            showToast('FFmpeg backend unavailable — staying on Direct Stream');
+          }
+        });
+        return;
+      }
+      showToast('FFmpeg backend unavailable — staying on Direct Stream');
+      return;
+    }
+    restartTranscodeAt(savedPos, desiredPlayingRef.current);
     setDecoderMode(next);
     const label =
       next === 'hw'
         ? 'HW Decoder (FFmpeg Remux)'
-        : next === 'sw'
-          ? 'SW Decoder (FFmpeg Transcode)'
-          : 'Direct Stream';
+        : 'SW Decoder (FFmpeg Transcode)';
     showToast(`Switched to ${label}`);
   };
 
@@ -2540,7 +2703,10 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
           if (v.videoWidth > 0 && v.videoHeight > 0) {
             setVideoDimensions({width: v.videoWidth, height: v.videoHeight});
           }
-          if (
+          if (v.duration === Infinity && !isUsingTranscodeEngine) {
+            isLiveStreamRef.current = true;
+            setIsLiveStream(true);
+          } else if (
             v.duration &&
             Number.isFinite(v.duration) &&
             v.duration < 86400 &&
@@ -2549,10 +2715,14 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
             rawDurationRef.current = v.duration;
             setRawVideoDuration(v.duration);
           }
-          if (!isHlsStream && !isDashStream) {
+          if (
+            activeEngineKindRef.current === 'native-html5' ||
+            activeEngineKindRef.current === 'native-hls'
+          ) {
             const resumeTarget = pendingDirectResumeRef.current;
             if (
               !isUsingTranscodeEngine &&
+              !isLiveStreamRef.current &&
               resumeTarget > 5 &&
               resumeTarget < (v.duration || Infinity) - 5
             ) {
@@ -2561,6 +2731,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
                 v.seekable.length === 0 ||
                 v.seekable.end(v.seekable.length - 1) >= resumeTarget;
               if (canSeekNow) {
+                pendingDirectResumeRef.current = 0;
                 isSeekingRef.current = true;
                 pendingSeekTargetRef.current = resumeTarget;
                 pendingSeekTimeRef.current = resumeTarget;
@@ -2597,6 +2768,11 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
         }}
         onDurationChange={e => {
           const v = e.currentTarget;
+          if (v.duration === Infinity && !isUsingTranscodeEngine) {
+            isLiveStreamRef.current = true;
+            setIsLiveStream(true);
+            return;
+          }
           if (
             v.duration &&
             Number.isFinite(v.duration) &&
@@ -2616,7 +2792,12 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
           isSeekingRef.current = false;
           setIsBuffering(false);
 
-          if (!isUsingTranscodeEngine && !isHlsStream && !isDashStream) {
+          if (
+            !isUsingTranscodeEngine &&
+            !isHlsStream &&
+            !isDashStream &&
+            !isLiveStreamRef.current
+          ) {
             const requested = lastRequestedDirectSeekRef.current;
             lastRequestedDirectSeekRef.current = 0;
             if (
@@ -2647,16 +2828,18 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
           setPendingSeekTime(null);
           rawTimeRef.current = actualRaw;
           const effectiveActual = isUsingTranscodeEngine
-            ? transcodeOffset + actualRaw
+            ? transcodeOffsetRef.current + actualRaw
             : actualRaw;
           latestPositionRef.current = effectiveActual;
           pausedAtPositionRef.current = effectiveActual;
           syncTimelineDom();
           updateActiveSkipForTime(effectiveActual);
-          const effectiveDur =
-            probedDuration ||
-            (Number.isFinite(v.duration) && v.duration < 86400 ? v.duration : 0);
-          persistProgressNow(effectiveActual, effectiveDur, true);
+          if (!isLiveStreamRef.current) {
+            const effectiveDur =
+              probedDuration ||
+              (Number.isFinite(v.duration) && v.duration < 86400 ? v.duration : 0);
+            persistProgressNow(effectiveActual, effectiveDur, true);
+          }
         }}
         onPlay={e => {
           const v = e.currentTarget;
@@ -2666,39 +2849,58 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
           if (audioCtxRef.current?.state === 'suspended') {
             audioCtxRef.current.resume().catch(() => {});
           }
-          const nowPos = isUsingTranscodeEngine
-            ? transcodeOffset + v.currentTime
-            : v.currentTime;
-          if (
-            !isSeekingRef.current &&
-            pausedAtPositionRef.current > 15 &&
-            nowPos + 15 < pausedAtPositionRef.current
-          ) {
-            if (isUsingTranscodeEngine) {
-              restartTranscodeAt(pausedAtPositionRef.current, true);
-              return;
+          // ONLY guard chunked FFmpeg transcode pipes against browser reload-to-0 resets (BUG B).
+          // For direct, HLS, and DASH streams, NEVER overwrite v.currentTime on play!
+          if (isUsingTranscodeEngine && !isSeekingRef.current) {
+            const currentOffset = transcodeOffsetRef.current;
+            const nowPos = currentOffset + v.currentTime;
+            const expectedPos = Math.max(
+              pausedAtPositionRef.current,
+              latestPositionRef.current,
+            );
+            const pipeReset = isSuspiciousTranscodeReset({
+              isTranscode: true,
+              videoCurrentTime: v.currentTime,
+              transcodeOffset: currentOffset,
+              lastConfirmedEffectivePos: expectedPos,
+            });
+            if (
+              pipeReset ||
+              (expectedPos > currentOffset + 3 && nowPos + 3 < expectedPos)
+            ) {
+              restartTranscodeAt(expectedPos, true);
             }
-            v.currentTime = pausedAtPositionRef.current;
           }
         }}
         onPause={e => {
           setIsPlaying(false);
           const v = e.currentTarget;
           if (!isSeekingRef.current && pendingSeekTargetRef.current === null) {
+            const currentOffset = transcodeOffsetRef.current;
+            const pipeReset = isSuspiciousTranscodeReset({
+              isTranscode: isUsingTranscodeEngine,
+              videoCurrentTime: v.currentTime,
+              transcodeOffset: currentOffset,
+              lastConfirmedEffectivePos: latestPositionRef.current,
+            });
             const pos =
-              v.error || v.readyState === 0
+              v.error || v.readyState === 0 || pipeReset
                 ? latestPositionRef.current
                 : isUsingTranscodeEngine
-                  ? transcodeOffset + v.currentTime
+                  ? currentOffset + v.currentTime
                   : v.currentTime;
             latestPositionRef.current = pos;
             pausedAtPositionRef.current = pos;
-            rawTimeRef.current = v.currentTime;
+            if (!pipeReset) {
+              rawTimeRef.current = v.currentTime;
+            }
             syncTimelineDom();
-            const effectiveDur =
-              probedDuration ||
-              (Number.isFinite(v.duration) && v.duration < 86400 ? v.duration : 0);
-            persistProgressNow(pos, effectiveDur, true);
+            if (!isLiveStreamRef.current) {
+              const effectiveDur =
+                probedDuration ||
+                (Number.isFinite(v.duration) && v.duration < 86400 ? v.duration : 0);
+              persistProgressNow(pos, effectiveDur, true);
+            }
           }
         }}
         onWaiting={() => setIsBuffering(true)}
@@ -2708,22 +2910,35 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
           }
         }}
         onPlaying={e => {
+          const v = e.currentTarget;
           setIsBuffering(false);
           setPlaybackError(null);
-          isSeekingRef.current = false;
-          pendingSeekTargetRef.current = null;
-          pendingSeekTimeRef.current = null;
-          setPendingSeekTime(null);
           stallRecoveryKeyRef.current = '';
-          e.currentTarget.playbackRate = playbackSpeedRef.current;
+          v.playbackRate = playbackSpeedRef.current;
+          const currentOffset = transcodeOffsetRef.current;
+          const effectiveNow = isUsingTranscodeEngine
+            ? currentOffset + v.currentTime
+            : v.currentTime;
+          if (
+            !v.seeking &&
+            (pendingSeekTargetRef.current === null ||
+              Math.abs(effectiveNow - pendingSeekTargetRef.current) < 3.5 ||
+              isUsingTranscodeEngine)
+          ) {
+            isSeekingRef.current = false;
+            pendingSeekTargetRef.current = null;
+            pendingSeekTimeRef.current = null;
+            setPendingSeekTime(null);
+          }
         }}
         onCanPlay={e => {
           const v = e.currentTarget;
           setIsBuffering(false);
           if (
             !isUsingTranscodeEngine &&
-            !isHlsStream &&
-            !isDashStream &&
+            (activeEngineKindRef.current === 'native-html5' ||
+              activeEngineKindRef.current === 'native-hls') &&
+            !isLiveStreamRef.current &&
             pendingDirectResumeRef.current > 5
           ) {
             const target = pendingDirectResumeRef.current;
@@ -2749,6 +2964,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
         onTimeUpdate={e => {
           const v = e.currentTarget;
           if (
+            !isLiveStreamRef.current &&
             v.duration &&
             Number.isFinite(v.duration) &&
             v.duration < 86400 &&
@@ -2758,21 +2974,55 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
             setRawVideoDuration(v.duration);
           }
           if (v.buffered.length > 0) {
-            bufferedEndRef.current = v.buffered.end(v.buffered.length - 1);
+            let activeBufEnd = v.buffered.end(v.buffered.length - 1);
+            for (let i = 0; i < v.buffered.length; i++) {
+              if (
+                v.currentTime >= v.buffered.start(i) - 0.5 &&
+                v.currentTime <= v.buffered.end(i) + 0.5
+              ) {
+                activeBufEnd = v.buffered.end(i);
+                break;
+              }
+            }
+            bufferedEndRef.current = activeBufEnd;
           }
           if (v.seeking || isSeekingRef.current) {
             return;
           }
-          if (pendingSeekTargetRef.current !== null && v.currentTime >= 0.1) {
-            pendingSeekTargetRef.current = null;
-            pendingSeekTimeRef.current = null;
-            setPendingSeekTime(null);
+
+          const currentOffset = transcodeOffsetRef.current;
+          // CRITICAL BUG B GUARD: If chunked FFmpeg pipe dropped & browser reset currentTime -> 0,
+          // DO NOT clobber latestPositionRef (e.g. 18:00) with transcodeOffset (5:00)!
+          if (
+            isSuspiciousTranscodeReset({
+              isTranscode: isUsingTranscodeEngine,
+              videoCurrentTime: v.currentTime,
+              transcodeOffset: currentOffset,
+              lastConfirmedEffectivePos: latestPositionRef.current,
+            })
+          ) {
+            if (desiredPlayingRef.current && !v.paused) {
+              restartTranscodeAt(latestPositionRef.current, true);
+            }
+            return;
+          }
+
+          const effectiveNow = isUsingTranscodeEngine
+            ? currentOffset + v.currentTime
+            : v.currentTime;
+
+          // Only clear pendingSeekTargetRef once playback has genuinely arrived near the seek target
+          if (pendingSeekTargetRef.current !== null) {
+            if (Math.abs(effectiveNow - pendingSeekTargetRef.current) < 2.5) {
+              pendingSeekTargetRef.current = null;
+              pendingSeekTimeRef.current = null;
+              setPendingSeekTime(null);
+            } else {
+              return;
+            }
           }
 
           rawTimeRef.current = v.currentTime;
-          const effectiveNow = isUsingTranscodeEngine
-            ? transcodeOffset + v.currentTime
-            : v.currentTime;
           const effectiveDur =
             probedDuration ||
             (Number.isFinite(v.duration) && v.duration < 86400 ? v.duration : 0);
@@ -2781,9 +3031,16 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
           if (!v.paused) {
             pausedAtPositionRef.current = effectiveNow;
           }
+          if (typeof window !== 'undefined' && (window as any).__vegaPlayerDebug) {
+            (window as any).__vegaPlayerDebug.effectiveTime = effectiveNow;
+            (window as any).__vegaPlayerDebug.bufferedAheadSec = getBufferedAheadSec(v);
+            (window as any).__vegaPlayerDebug.isLive = isLiveStreamRef.current;
+          }
           syncTimelineDom();
           updateActiveSkipForTime(effectiveNow);
-          persistProgressNow(effectiveNow, effectiveDur, false);
+          if (!isLiveStreamRef.current) {
+            persistProgressNow(effectiveNow, effectiveDur, false);
+          }
         }}
         onEnded={() => {
           if (sleepOption === 'episode') {
@@ -2815,9 +3072,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
             selectedStream?.type?.toLowerCase() === 'iframe';
           const tried = triedDecoderStagesRef.current;
           const mediaErrCode = e.currentTarget.error?.code;
-          const isMkvContainer =
-            selectedStream?.type?.toLowerCase() === 'mkv' ||
-            (selectedStream?.link || '').toLowerCase().includes('.mkv');
+          const isMkvContainer = streamInspection.isMkv;
           const recoveryPos = Math.floor(
             latestPositionRef.current > 3
               ? latestPositionRef.current
@@ -2830,39 +3085,88 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
             lastProxyErrorUrlRef.current = resolvedVideoUrl;
           }
 
-          if (!isWebpageCandidate) {
+          if (!isWebpageCandidate && !isLocalBlob) {
+            // Stage 1: If direct playback failed (e.g., CORS / 403 / referer check), fall back to /api/stream-proxy
             if (
               decoderMode === 'direct' &&
-              !useRemoteProxyFallback &&
+              useRawUrlFallback &&
+              !tried.has('proxy-after-direct')
+            ) {
+              tried.add('proxy-after-direct');
+              pendingDirectResumeRef.current = recoveryPos;
+              if (isRemoteTranscodeHost) {
+                if (remoteBackendBase) {
+                  void ensureBackendAwakeForFeature(12000).then(ok => {
+                    if (ok) {
+                      setActiveProxyBase(remoteBackendBase);
+                      setUseRawUrlFallback(false);
+                    } else if (netlifyFallbackBase) {
+                      setActiveProxyBase(netlifyFallbackBase);
+                      setUseRawUrlFallback(false);
+                    } else {
+                      const switched = switchToNextStream();
+                      if (!switched) {
+                        setPlaybackError(
+                          'Direct stream failed and remote proxy backend is unavailable.',
+                        );
+                        setIsBuffering(false);
+                      }
+                    }
+                  });
+                  return;
+                }
+                if (netlifyFallbackBase) {
+                  setActiveProxyBase(netlifyFallbackBase);
+                  setUseRawUrlFallback(false);
+                  return;
+                }
+              } else {
+                setActiveProxyBase('');
+                setUseRawUrlFallback(false);
+                return;
+              }
+            }
+
+            // Stage 2: If proxying on non-remote failed and a remote backend is configured, try remote backend proxy
+            if (
+              decoderMode === 'direct' &&
+              !useRawUrlFallback &&
               Boolean(remoteBackendBase) &&
               streamProxyBase !== remoteBackendBase &&
-              !isLocalBlob &&
-              !tried.has('remote')
+              !tried.has('remote-proxy')
             ) {
-              tried.add('remote');
-              setUseRemoteProxyFallback(true);
+              tried.add('remote-proxy');
+              pendingDirectResumeRef.current = recoveryPos;
+              void ensureBackendAwakeForFeature(12000).then(ok => {
+                if (ok) {
+                  setActiveProxyBase(remoteBackendBase);
+                  setUseRawUrlFallback(false);
+                }
+              });
               return;
             }
+
+            // Stage 3: Only escalate to FFmpeg remux ('hw') for non-HLS/non-DASH when native playback/decode failed
             if (
               decoderMode === 'direct' &&
-              transcodeAvailable === true &&
-              !isLocalBlob &&
               !isHlsStream &&
               !isDashStream &&
+              transcodeAvailableRef.current === true &&
               !tried.has('hw')
             ) {
               tried.add('hw');
               restartTranscodeAt(recoveryPos, desiredPlayingRef.current);
               setDecoderMode('hw');
-              showToast('Switching to HW Remux Decoder...');
+              showToast('Native playback unsupported — switching to HW Remux...');
               return;
             }
+
+            // Stage 4: Escalate to software H.264 transcode ('sw') only if HW remux failed (e.g., HEVC on non-HEVC browser)
             if (
               decoderMode !== 'sw' &&
-              transcodeAvailable === true &&
-              !isLocalBlob &&
               !isHlsStream &&
               !isDashStream &&
+              transcodeAvailableRef.current === true &&
               !tried.has('sw')
             ) {
               tried.add('sw');
@@ -2871,41 +3175,10 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
               showToast('Switching to SW H.264 Decoder...');
               return;
             }
-            if (
-              decoderMode !== 'direct' &&
-              !tried.has('direct-reset')
-            ) {
-              tried.add('direct-reset');
-              pendingDirectResumeRef.current = recoveryPos;
-              setTranscodeRequestStart(0);
-              setTranscodeOffset(0);
-              setDecoderMode('direct');
-              if (Boolean(remoteBackendBase) && streamProxyBase !== remoteBackendBase) {
-                setUseRemoteProxyFallback(true);
-              }
-              showToast('Switching to Direct Stream...');
-              return;
-            }
-            if (
-              useRawUrlFallback &&
-              !isLocalBlob &&
-              !tried.has('proxy-after-raw') &&
-              (!isRemoteTranscodeHost ||
-                (Boolean(remoteBackendBase) && backendStatus === 'connected'))
-            ) {
-              tried.add('proxy-after-raw');
-              if (isRemoteTranscodeHost) {
-                setUseRemoteProxyFallback(true);
-              }
-              setUseRawUrlFallback(false);
-              return;
-            }
-            if (
-              !useRawUrlFallback &&
-              !isLocalBlob &&
-              !tried.has('raw')
-            ) {
-              tried.add('raw');
+
+            // Stage 5: If we started on proxy (custom headers) and proxy failed (e.g., Cloudflare IP block), try direct raw URL
+            if (!useRawUrlFallback && !tried.has('raw-after-proxy')) {
+              tried.add('raw-after-proxy');
               if (lastProxyErrorUrlRef.current) {
                 void inspectProxyFailure(
                   lastProxyErrorUrlRef.current,
@@ -2913,6 +3186,11 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
                   true,
                 );
               }
+              pendingDirectResumeRef.current = recoveryPos;
+              setTranscodeRequestStart(0);
+              transcodeOffsetRef.current = 0;
+              setTranscodeOffset(0);
+              setDecoderMode('direct');
               setUseRawUrlFallback(true);
               return;
             }
@@ -3233,6 +3511,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
                 {/* Decoder Button (HW / SW / DIR badge just like Vega Android) */}
                 {!isLocalBlob && !isHlsStream && (
                   <button
+                    data-testid="player-decoder-btn"
                     onClick={cycleDecoderMode}
                     className="relative p-2 rounded-full hover:bg-white/10 text-white flex items-center justify-center cursor-pointer"
                     title="Switch Video Decoder (HW Remux / SW Transcode / Direct)">
@@ -3304,6 +3583,7 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
             )}
 
             <button
+              data-testid="player-play-pause-btn"
               onClick={togglePlay}
               className="w-20 h-20 rounded-full hover:bg-white/10 active:scale-95 flex items-center justify-center text-white transition-transform cursor-pointer">
               {isBuffering ? (
@@ -3353,8 +3633,16 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
               {/* Interactive Seek Track */}
               <div
                 ref={seekTrackRef}
+                data-testid="player-seek-track"
                 onPointerDown={e => {
-                  if (!seekTrackRef.current || duration <= 0) return;
+                  if (!seekTrackRef.current) return;
+                  const range = getSeekableTimelineRange(videoRef.current, {
+                    probedDuration: duration,
+                    hls: hlsRef.current,
+                    dash: dashRef.current,
+                    isTranscode: isUsingTranscodeEngine,
+                  });
+                  if (range.duration <= 0) return;
                   seekScrubDraggingRef.current = true;
                   seekScrubCommittedRef.current = false;
                   try {
@@ -3366,17 +3654,24 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
                     Math.min(1, (e.clientX - rect.left) / rect.width),
                   );
                   setHoverLeftPx(e.clientX - rect.left);
-                  setHoverTime(ratio * duration);
+                  setHoverTime(range.start + ratio * range.duration);
                 }}
                 onPointerMove={e => {
-                  if (!seekTrackRef.current || duration <= 0) return;
+                  if (!seekTrackRef.current) return;
+                  const range = getSeekableTimelineRange(videoRef.current, {
+                    probedDuration: duration,
+                    hls: hlsRef.current,
+                    dash: dashRef.current,
+                    isTranscode: isUsingTranscodeEngine,
+                  });
+                  if (range.duration <= 0) return;
                   const rect = seekTrackRef.current.getBoundingClientRect();
                   const ratio = Math.max(
                     0,
                     Math.min(1, (e.clientX - rect.left) / rect.width),
                   );
                   setHoverLeftPx(e.clientX - rect.left);
-                  setHoverTime(ratio * duration);
+                  setHoverTime(range.start + ratio * range.duration);
                 }}
                 onPointerUp={e => {
                   if (!seekScrubDraggingRef.current) return;
@@ -3385,26 +3680,40 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
                   try {
                     e.currentTarget.releasePointerCapture(e.pointerId);
                   } catch {}
-                  if (!seekTrackRef.current || duration <= 0) return;
+                  if (!seekTrackRef.current) return;
+                  const range = getSeekableTimelineRange(videoRef.current, {
+                    probedDuration: duration,
+                    hls: hlsRef.current,
+                    dash: dashRef.current,
+                    isTranscode: isUsingTranscodeEngine,
+                  });
+                  if (range.duration <= 0) return;
                   const rect = seekTrackRef.current.getBoundingClientRect();
                   const ratio = Math.max(
                     0,
                     Math.min(1, (e.clientX - rect.left) / rect.width),
                   );
-                  seekTo(ratio * duration);
+                  seekTo(range.start + ratio * range.duration);
                 }}
                 onPointerCancel={() => {
                   seekScrubDraggingRef.current = false;
                 }}
                 onMouseMove={e => {
-                  if (!seekTrackRef.current || duration <= 0) return;
+                  if (!seekTrackRef.current) return;
+                  const range = getSeekableTimelineRange(videoRef.current, {
+                    probedDuration: duration,
+                    hls: hlsRef.current,
+                    dash: dashRef.current,
+                    isTranscode: isUsingTranscodeEngine,
+                  });
+                  if (range.duration <= 0) return;
                   const rect = seekTrackRef.current.getBoundingClientRect();
                   const ratio = Math.max(
                     0,
                     Math.min(1, (e.clientX - rect.left) / rect.width),
                   );
                   setHoverLeftPx(e.clientX - rect.left);
-                  setHoverTime(ratio * duration);
+                  setHoverTime(range.start + ratio * range.duration);
                 }}
                 onMouseLeave={() => {
                   if (!seekScrubDraggingRef.current) {
@@ -3416,17 +3725,24 @@ export const Player: React.FC<{routeParams: PlayerRouteParams}> = ({
                     seekScrubCommittedRef.current = false;
                     return;
                   }
-                  if (!seekTrackRef.current || duration <= 0) return;
+                  if (!seekTrackRef.current) return;
+                  const range = getSeekableTimelineRange(videoRef.current, {
+                    probedDuration: duration,
+                    hls: hlsRef.current,
+                    dash: dashRef.current,
+                    isTranscode: isUsingTranscodeEngine,
+                  });
+                  if (range.duration <= 0) return;
                   const rect = seekTrackRef.current.getBoundingClientRect();
                   const ratio = Math.max(
                     0,
                     Math.min(1, (e.clientX - rect.left) / rect.width),
                   );
-                  seekTo(ratio * duration);
+                  seekTo(range.start + ratio * range.duration);
                 }}
                 className="relative flex-1 h-6 flex items-center cursor-pointer group touch-none">
                 {/* Hover Timestamp Preview Pill (Exact Vega Seekbar preview) */}
-                {hoverTime !== null && duration > 0 && (
+                {hoverTime !== null && (duration > 0 || isLiveStream) && (
                   <div
                     className="absolute bottom-7 -translate-x-1/2 px-2.5 py-1 rounded-md bg-black/90 border border-white/15 text-[11px] font-semibold text-white whitespace-nowrap pointer-events-none z-20"
                     style={{left: hoverLeftPx}}>

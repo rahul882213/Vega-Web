@@ -1029,7 +1029,6 @@ export function isKnownH2OrCdnHost(targetUrl: string): boolean {
     lower.includes('aoneroom.com') ||
     lower.includes('bcdnxw') ||
     lower.includes('bcdnw') ||
-    lower.includes('moviebox') ||
     lower.includes('enacdn.net')
   );
 }
@@ -1178,13 +1177,18 @@ function createIpScopedHttpsAgent(targetHost: string, overrideIp: string) {
   return agent;
 }
 
-async function resolveAlternateEdgeIps(hostname: string): Promise<string[]> {
+async function resolveAlternateEdgeIps(
+  hostname: string,
+  maxWaitMs = 2400,
+): Promise<string[]> {
   const host = String(hostname || '').toLowerCase().trim();
   if (!host) return [];
   const cached = alternateEdgeIpsCache.get(host);
   if (cached && Date.now() - cached.at < EDGE_CACHE_TTL_MS) {
     return cached.ips;
   }
+
+  const boundedDohTimeoutMs = Math.max(600, Math.min(2600, Math.floor(maxWaitMs)));
 
   const ecsSubnets = [
     '203.116.0.0/16',
@@ -1199,7 +1203,7 @@ async function resolveAlternateEdgeIps(hostname: string): Promise<string[]> {
       url: dohUrl,
       method: 'GET',
       headers,
-      timeoutMs: 3000,
+      timeoutMs: boundedDohTimeoutMs,
     });
     return JSON.parse(res.data.toString('utf8'));
   };
@@ -1287,8 +1291,12 @@ export async function executeApiProxy(
 
   if (params.headers && typeof params.headers === 'object') {
     for (const [k, v] of Object.entries(params.headers)) {
-      if (v !== undefined && v !== null && String(v).trim() !== '') {
+      if (v !== undefined && v !== null) {
         const lower = k.toLowerCase();
+        const strVal = String(v);
+        if (strVal.trim() === '' && !lower.startsWith('x-')) {
+          continue;
+        }
         if (
           lower === 'host' ||
           lower === 'content-length' ||
@@ -1297,7 +1305,7 @@ export async function executeApiProxy(
         ) {
           continue;
         }
-        setHeaderCaseInsensitive(outgoingHeaders, k, String(v));
+        setHeaderCaseInsensitive(outgoingHeaders, k, strVal);
       }
     }
   }
@@ -1308,6 +1316,13 @@ export async function executeApiProxy(
       : undefined;
 
   const isSmallRangeProbeReq = isSmallRangeRequestHeader(outgoingHeaders);
+  if (!isSmallRangeProbeReq) {
+    setHeaderCaseInsensitive(
+      outgoingHeaders,
+      'Accept-Encoding',
+      'gzip, deflate, br',
+    );
+  }
   const PROXY_START = Date.now();
   const PROXY_OVERALL_BUDGET_MS = isSmallRangeProbeReq
     ? Math.min(options?.overallBudgetMs ?? 15000, 4000)
@@ -1375,8 +1390,12 @@ export async function executeApiProxy(
           const timer = setTimeout(() => {
             if (!resolved) {
               resolved = true;
-              h2Req?.destroy();
-              client?.close();
+              try {
+                h2Req?.destroy();
+              } catch {}
+              try {
+                client?.destroy();
+              } catch {}
               reject(new Error('HTTP/2 proxy timeout'));
             }
           }, timeoutMs);
@@ -1405,11 +1424,28 @@ export async function executeApiProxy(
                 : {}),
             };
             client = http2.connect(parsed.origin, connectOpts);
-            client.on('error', err => {
+            const failH2 = (err: Error) => {
               if (!resolved) {
                 resolved = true;
                 clearTimeout(timer);
+                try {
+                  h2Req?.destroy();
+                } catch {}
+                try {
+                  client?.destroy();
+                } catch {}
                 reject(err);
+              }
+            };
+            client.on('error', err => failH2(err));
+            client.on('goaway', () => {
+              if (!resolved) {
+                failH2(new Error('HTTP/2 session received GOAWAY'));
+              }
+            });
+            client.on('close', () => {
+              if (!resolved) {
+                failH2(new Error('HTTP/2 session closed before response completed'));
               }
             });
 
@@ -1536,13 +1572,25 @@ export async function executeApiProxy(
               }
 
               const rawData = Buffer.concat(chunks);
+              let finalData: Buffer = capAtProbeLimit
+                ? rawData.slice(0, MAX_BINARY_PROBE_BUFFER_BYTES)
+                : rawData;
+              if (!capAtProbeLimit) {
+                const dec = maybeDecompressBuffer(
+                  finalData,
+                  cleanHeaders['content-encoding'],
+                );
+                if (dec.decompressed) {
+                  finalData = dec.data;
+                  delete cleanHeaders['content-encoding'];
+                  delete cleanHeaders['content-length'];
+                }
+              }
               resolve({
                 status: statusCode,
                 statusText: '',
                 headers: cleanHeaders,
-                data: capAtProbeLimit
-                  ? rawData.slice(0, MAX_BINARY_PROBE_BUFFER_BYTES)
-                  : rawData,
+                data: finalData,
                 finalUrl: targetUrl,
               });
             };
@@ -1577,17 +1625,15 @@ export async function executeApiProxy(
               finalizeH2Response();
             });
             h2Req.on('close', () => {
-              if (!resolved && chunks.length > 0) {
+              if (resolved) return;
+              if (chunks.length > 0 || respHeaders[':status']) {
                 finalizeH2Response();
+              } else {
+                failH2(new Error('HTTP/2 stream closed without response'));
               }
             });
             h2Req.on('error', err => {
-              if (!resolved) {
-                resolved = true;
-                clearTimeout(timer);
-                client?.close();
-                reject(err);
-              }
+              failH2(err);
             });
 
             if (
@@ -1861,7 +1907,11 @@ export async function executeApiProxy(
     !isCfMitigatedChallenge(response) &&
     remainingBudgetMs() > 2600
   ) {
-    const altIps = await resolveAlternateEdgeIps(initialUrlObj.hostname);
+    const dohWaitMs = Math.min(2000, Math.max(700, remainingBudgetMs() - 1800));
+    const altIps = await resolveAlternateEdgeIps(
+      initialUrlObj.hostname,
+      dohWaitMs,
+    );
     for (const ip of altIps.slice(0, 2)) {
       if (remainingBudgetMs() < 1600) break;
       let candidate: any;

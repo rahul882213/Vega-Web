@@ -141,6 +141,7 @@ export default async function handler(req: Request): Promise<Response> {
   if (route === '/proxy' || route === '/edge-proxy') {
     let targetUrlForLog = 'missing-url';
     let methodForLog = req.method || 'GET';
+    const startedAt = Date.now();
     try {
       let bodyJson: Record<string, any> = {};
       if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -225,7 +226,7 @@ export default async function handler(req: Request): Promise<Response> {
           bodyBase64,
           redirect,
         },
-        {overallBudgetMs: 8500},
+        {overallBudgetMs: 8200},
       );
 
       return jsonResponse(payload, 200, corsHeaders);
@@ -236,12 +237,13 @@ export default async function handler(req: Request): Promise<Response> {
         msg.includes('Malformed target URL') ||
         msg.includes('Unsupported URL protocol') ||
         msg.includes('Target host is not permitted');
+      const isTimeoutError = /timeout|timed out/i.test(msg);
       console.warn(
-        `[NetlifyProxy] FAIL ${String(methodForLog).toUpperCase()} ${targetUrlForLog} -> ${msg}`,
+        `[NetlifyProxy] FAIL ${String(methodForLog).toUpperCase()} ${targetUrlForLog} (${Date.now() - startedAt}ms) -> ${msg}`,
       );
       return jsonResponse(
         {error: msg},
-        isValidationError ? 400 : 502,
+        isValidationError ? 400 : isTimeoutError ? 504 : 502,
         corsHeaders,
       );
     }

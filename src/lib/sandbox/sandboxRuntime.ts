@@ -533,6 +533,39 @@ function runWithTimeout<T>(
   });
 }
 
+type ProxyFetchResult = {
+  status: number;
+  statusText: string;
+  url: string;
+  headers: Record<string, string>;
+  bodyBytes: Uint8Array;
+  bodyText: string;
+};
+
+const inflightGetProxyRequests = new Map<string, Promise<ProxyFetchResult>>();
+
+function cloneProxyFetchResult(result: ProxyFetchResult): ProxyFetchResult {
+  return {
+    ...result,
+    headers: {...result.headers},
+    bodyBytes: new Uint8Array(result.bodyBytes),
+  };
+}
+
+function buildGetDedupeKey(
+  author: string,
+  url: string,
+  headers: Record<string, string>,
+  redirectMode: 'follow' | 'manual',
+  preferRemoteBackend: boolean,
+): string {
+  const sortedHeaders = Object.keys(headers)
+    .sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()))
+    .map(k => `${k.toLowerCase()}=${headers[k]}`)
+    .join('&');
+  return `${author.toLowerCase()}|${url}|${redirectMode}|${preferRemoteBackend ? '1' : '0'}|${sortedHeaders}`;
+}
+
 export async function proxyFetch(
   author: string,
   url: string,
@@ -544,14 +577,123 @@ export async function proxyFetch(
     signal?: AbortSignal;
     preferRemoteBackend?: boolean;
   },
-): Promise<{
-  status: number;
-  statusText: string;
-  url: string;
-  headers: Record<string, string>;
-  bodyBytes: Uint8Array;
-  bodyText: string;
-}> {
+): Promise<ProxyFetchResult> {
+  const method = (init?.method || 'GET').toUpperCase();
+  const headers: Record<string, string> = {...(init?.headers || {})};
+  const redirectMode: 'follow' | 'manual' =
+    init?.redirect === 'manual' ? 'manual' : 'follow';
+  const preferRemote = Boolean(init?.preferRemoteBackend);
+
+  // Coalesce identical concurrent GET requests (e.g. MovieBox Trending & TV Series hitting the same endpoint)
+  if (method === 'GET' && !init?.body) {
+    const dedupeKey = buildGetDedupeKey(
+      author,
+      url,
+      headers,
+      redirectMode,
+      preferRemote,
+    );
+    const existing = inflightGetProxyRequests.get(dedupeKey);
+    if (existing) {
+      if (init?.signal?.aborted) {
+        throw (init.signal as any).reason instanceof Error
+          ? (init.signal as any).reason
+          : new Error('Request aborted');
+      }
+      return await new Promise<ProxyFetchResult>((resolve, reject) => {
+        let settled = false;
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          reject(
+            (init?.signal as any)?.reason instanceof Error
+              ? (init?.signal as any).reason
+              : new Error('Request aborted'),
+          );
+        };
+        init?.signal?.addEventListener('abort', onAbort, {once: true});
+        existing.then(
+          val => {
+            if (settled) return;
+            settled = true;
+            init?.signal?.removeEventListener('abort', onAbort);
+            resolve(cloneProxyFetchResult(val));
+          },
+          err => {
+            if (settled) return;
+            settled = true;
+            init?.signal?.removeEventListener('abort', onAbort);
+            reject(err);
+          },
+        );
+      });
+    }
+
+    const sharedPromise = executeProxyFetchInternal(author, url, {
+      ...init,
+      method,
+      headers,
+      redirect: redirectMode,
+      preferRemoteBackend: preferRemote,
+      signal: undefined,
+    }).finally(() => {
+      if (inflightGetProxyRequests.get(dedupeKey) === sharedPromise) {
+        inflightGetProxyRequests.delete(dedupeKey);
+      }
+    });
+    inflightGetProxyRequests.set(dedupeKey, sharedPromise);
+
+    if (!init?.signal) {
+      return await sharedPromise;
+    }
+    return await new Promise<ProxyFetchResult>((resolve, reject) => {
+      let settled = false;
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        reject(
+          (init.signal as any)?.reason instanceof Error
+            ? (init.signal as any).reason
+            : new Error('Request aborted'),
+        );
+      };
+      if (init.signal?.aborted) {
+        onAbort();
+        return;
+      }
+      init.signal?.addEventListener('abort', onAbort, {once: true});
+      sharedPromise.then(
+        val => {
+          if (settled) return;
+          settled = true;
+          init.signal?.removeEventListener('abort', onAbort);
+          resolve(cloneProxyFetchResult(val));
+        },
+        err => {
+          if (settled) return;
+          settled = true;
+          init.signal?.removeEventListener('abort', onAbort);
+          reject(err);
+        },
+      );
+    });
+  }
+
+  return await executeProxyFetchInternal(author, url, init);
+}
+
+async function executeProxyFetchInternal(
+  author: string,
+  url: string,
+  init?: {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string | Uint8Array | null;
+    redirect?: 'follow' | 'manual';
+    signal?: AbortSignal;
+    preferRemoteBackend?: boolean;
+  },
+): Promise<ProxyFetchResult> {
   const method = (init?.method || 'GET').toUpperCase();
   const headers: Record<string, string> = {...(init?.headers || {})};
   const safeLogUrl = sanitizeUrlForLog(url);
@@ -560,7 +702,7 @@ export async function proxyFetch(
     method,
   });
 
-  const overallBudgetMs = isCorsSafeDirectHost(url) ? 10000 : 21000;
+  const overallBudgetMs = isCorsSafeDirectHost(url) ? 10000 : 26000;
   const deadline = Date.now() + overallBudgetMs;
   const remainingMs = () => Math.max(0, deadline - Date.now());
 
@@ -759,8 +901,10 @@ export async function proxyFetch(
     }
     const isConfiguredSnapDeploy =
       Boolean(remoteBackend) && endpoint.startsWith(remoteBackend);
+    const isNetlifyProxy =
+      endpoint === netlifyProxyEndpoint && Boolean(netlifyProxyEndpoint);
     const timeoutCap = Math.min(
-      isConfiguredSnapDeploy ? 17500 : 12000,
+      isConfiguredSnapDeploy ? 15500 : isNetlifyProxy ? 10500 : 12000,
       remainingMs(),
     );
     const linked = createLinkedTimeoutSignal(init?.signal, timeoutCap);
@@ -874,7 +1018,15 @@ export async function proxyFetch(
       );
       return {skip: true as const};
     } catch (err: any) {
-      if (isConfiguredSnapDeploy && remoteBackend && !init?.signal?.aborted) {
+      const errMsg = String(err?.message || '').toLowerCase();
+      const isPerRequestTimeout =
+        errMsg.includes('timed out') || errMsg.includes('timeout');
+      if (
+        isConfiguredSnapDeploy &&
+        remoteBackend &&
+        !init?.signal?.aborted &&
+        !isPerRequestTimeout
+      ) {
         remoteBackendState = {
           status: 'unreachable',
           endpoint: remoteBackend,
@@ -1978,7 +2130,7 @@ export async function runProviderPosts(
           providerContext,
         }),
       ),
-      22000,
+      28000,
       `${params.providerValue} getPosts(${params.filter})`,
       params.signal,
     );
